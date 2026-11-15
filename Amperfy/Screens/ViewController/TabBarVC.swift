@@ -22,6 +22,7 @@
 import AmperfyKit
 import AVKit
 import DominantColors
+import MediaPlayer
 import Network
 import SwiftUI
 import UIKit
@@ -367,6 +368,10 @@ struct FireTVStatus: Decodable, Sendable {
   let shuffle: Bool?
   let repeatMode: Int?
   let queue: [FireTVQueueEntry]?
+  /// 0…1 – only reported by newer versions of Blackbox / the launcher
+  let volume: Double?
+  /// "system" (device volume, e.g. Echo Show) or "player" (FireTV with fixed HDMI volume)
+  let volumeMode: String?
 }
 
 struct FireTVQueueEntry: Decodable, Sendable, Hashable {
@@ -863,6 +868,7 @@ final class RemoteSession: PlayerRemoteRedirect {
     deviceName = name ?? host
     FireTVClient.savedHost = host
     PlayerRemote.redirect = self
+    RemoteVolumeButtons.shared.start()
     // the iPhone only works as a remote now
     if appDelegateRef.player.isPlaying {
       PlayerRemote.redirect = nil
@@ -876,6 +882,11 @@ final class RemoteSession: PlayerRemoteRedirect {
   func disconnect() {
     pollTask?.cancel()
     pollTask = nil
+    RemoteVolumeButtons.shared.stop()
+    volumeSendTask?.cancel()
+    volumeSendTask = nil
+    pendingVolume = nil
+    localVolume = nil
     client = nil
     status = nil
     deviceName = nil
@@ -900,7 +911,43 @@ final class RemoteSession: PlayerRemoteRedirect {
   func refresh() async {
     guard let client else { return }
     status = try? await client.status()
+    RemoteVolumeButtons.shared.remoteVolumeChanged(status?.volume)
     post()
+  }
+
+  // MARK: Volume
+
+  /// value set on the iPhone (buttons/slider) – shown until the device has caught up
+  private var localVolume: Double?
+  private var localVolumeDate = Date.distantPast
+  private var pendingVolume: Double?
+  private var volumeSendTask: Task<(), Never>?
+
+  /// Volume of the connected device (0…1); nil if it doesn't support volume control yet
+  var volume: Double? {
+    guard client != nil, status?.volume != nil || localVolume != nil else { return nil }
+    if let localVolume, Date().timeIntervalSince(localVolumeDate) < 2 { return localVolume }
+    return status?.volume ?? localVolume
+  }
+
+  /// Sets the volume on the device. Fast changes (holding a button, dragging) are coalesced:
+  /// only one request is in flight, afterwards the latest value is sent.
+  func setVolume(_ value: Double) {
+    guard client != nil else { return }
+    let v = min(max(value, 0), 1)
+    localVolume = v
+    localVolumeDate = Date()
+    pendingVolume = v
+    post()
+    guard volumeSendTask == nil else { return }
+    volumeSendTask = Task { @MainActor [weak self] in
+      while true {
+        guard let self, let next = self.pendingVolume, let client = self.client else { break }
+        self.pendingVolume = nil
+        try? await client.control("volume", value: next)
+      }
+      self?.volumeSendTask = nil
+    }
   }
 
   /// Transfers what plays on the iPhone to the TV
@@ -948,6 +995,235 @@ final class RemoteSession: PlayerRemoteRedirect {
       try? await client.control(action, value: value)
       await refresh()
     }
+  }
+}
+
+// MARK: - RemoteVolumeButtons (Blackbox)
+
+/// While the iPhone controls a Blackbox device, the iPhone's volume buttons change the volume there –
+/// like with AirPlay: the iPhone volume mirrors the device volume and the buttons move both.
+/// The previous iPhone volume is restored when the connection ends.
+@MainActor
+final class RemoteVolumeButtons {
+  static let shared = RemoteVolumeButtons()
+
+  private var volumeView: MPVolumeView?
+  private var observation: NSKeyValueObservation?
+  private var activeObserver: NSObjectProtocol?
+  private var originalVolume: Float?
+  /// changes we make ourselves are reported via KVO as well – ignore them until this date
+  private var ignoreUntil = Date.distantPast
+  private var lastUserChange = Date.distantPast
+  /// buttons only work once the iPhone volume shows the device volume (no sudden jumps)
+  private var isSynced = false
+  private(set) var isRunning = false
+
+  func start() {
+    guard !isRunning else { return }
+    isRunning = true
+    isSynced = false
+    let session = AVAudioSession.sharedInstance()
+    try? session.setActive(true)
+    originalVolume = session.outputVolume
+    installVolumeView()
+    observation = session.observe(\.outputVolume, options: [.new]) { _, change in
+      guard let value = change.newValue else { return }
+      Task { @MainActor in RemoteVolumeButtons.shared.systemVolumeChanged(value) }
+    }
+    activeObserver = NotificationCenter.default.addObserver(
+      forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+    ) { _ in
+      Task { @MainActor in RemoteVolumeButtons.shared.becameActive() }
+    }
+  }
+
+  func stop() {
+    guard isRunning else { return }
+    isRunning = false
+    isSynced = false
+    observation?.invalidate()
+    observation = nil
+    if let activeObserver { NotificationCenter.default.removeObserver(activeObserver) }
+    activeObserver = nil
+    if let originalVolume { setSystemVolume(originalVolume) }
+    originalVolume = nil
+    let view = volumeView
+    volumeView = nil
+    Task { @MainActor in
+      try? await Task.sleep(nanoseconds: 600_000_000)
+      view?.removeFromSuperview()
+    }
+    VolumeHUD.shared.hide()
+  }
+
+  /// the device reported its volume -> show it on the iPhone (not while the user is changing it)
+  func remoteVolumeChanged(_ value: Double?) {
+    guard isRunning, let value else { return }
+    guard Date().timeIntervalSince(lastUserChange) > 2 else { return }
+    let target = Float(value)
+    if !isSynced || abs(AVAudioSession.sharedInstance().outputVolume - target) > 0.04 {
+      setSystemVolume(target)
+    }
+    isSynced = true
+  }
+
+  /// volume slider in the player was moved
+  func userSetVolume(_ value: Double) {
+    guard isRunning else { return }
+    lastUserChange = Date()
+    setSystemVolume(Float(value))
+  }
+
+  private func becameActive() {
+    guard isRunning else { return }
+    try? AVAudioSession.sharedInstance().setActive(true)
+    installVolumeView()
+  }
+
+  private func systemVolumeChanged(_ value: Float) {
+    guard isRunning, isSynced, RemoteSession.shared.isRemoteActive else { return }
+    guard Date() > ignoreUntil else { return }
+    lastUserChange = Date()
+    RemoteSession.shared.setVolume(Double(value))
+    if !BlackboxPlayerVC.isShowing {
+      VolumeHUD.shared.show(value: Double(value), device: RemoteSession.shared.deviceName)
+    }
+  }
+
+  /// An MPVolumeView in the window lets the app set the system volume and hides the system HUD
+  /// (VolumeHUD shows the device volume instead).
+  private func installVolumeView() {
+    guard let window = Self.keyWindow() else { return }
+    if let volumeView, volumeView.window === window { return }
+    volumeView?.removeFromSuperview()
+    let view = MPVolumeView(frame: CGRect(x: -200, y: -200, width: 100, height: 40))
+    view.alpha = 0.01
+    view.isUserInteractionEnabled = false
+    view.isAccessibilityElement = false
+    view.accessibilityElementsHidden = true
+    window.addSubview(view)
+    volumeView = view
+  }
+
+  private func setSystemVolume(_ value: Float) {
+    installVolumeView()
+    guard let slider = volumeView?.subviews.compactMap({ $0 as? UISlider }).first else { return }
+    ignoreUntil = Date().addingTimeInterval(0.6)
+    // the slider of a freshly added MPVolumeView only reacts after a short moment
+    Task { @MainActor in
+      try? await Task.sleep(nanoseconds: 50_000_000)
+      slider.setValue(value, animated: false)
+    }
+  }
+
+  static func keyWindow() -> UIWindow? {
+    let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
+    return windows.first(where: \.isKeyWindow) ?? windows.first
+  }
+}
+
+// MARK: - VolumeHUD
+
+/// Small capsule at the top of the screen showing the volume of the connected device
+/// (replaces the system volume HUD while the iPhone works as a remote).
+@MainActor
+final class VolumeHUD {
+  static let shared = VolumeHUD()
+
+  private var container: UIVisualEffectView?
+  private let icon = UIImageView()
+  private let nameLabel = UILabel()
+  private let bar = UIProgressView(progressViewStyle: .default)
+  private var hideTask: Task<(), Never>?
+
+  func show(value: Double, device: String?) {
+    guard let window = RemoteVolumeButtons.keyWindow() else { return }
+    let hud = container ?? make()
+    if hud.superview !== window {
+      hud.removeFromSuperview()
+      window.addSubview(hud)
+      NSLayoutConstraint.activate([
+        hud.topAnchor.constraint(equalTo: window.safeAreaLayoutGuide.topAnchor, constant: 8),
+        hud.centerXAnchor.constraint(equalTo: window.centerXAnchor),
+        hud.widthAnchor.constraint(equalToConstant: 230),
+      ])
+      hud.alpha = 0
+      hud.transform = CGAffineTransform(translationX: 0, y: -12)
+    }
+    let symbol: String
+    switch value {
+    case ..<0.001: symbol = "speaker.slash.fill"
+    case ..<0.34: symbol = "speaker.wave.1.fill"
+    case ..<0.67: symbol = "speaker.wave.2.fill"
+    default: symbol = "speaker.wave.3.fill"
+    }
+    icon.image = UIImage(systemName: symbol)
+    nameLabel.text = device ?? "FireTV"
+    bar.setProgress(Float(value), animated: hud.alpha > 0)
+    hud.accessibilityLabel = "\(T("Lautstärke")) \(device ?? "FireTV")"
+    hud.accessibilityValue = "\(Int((value * 100).rounded())) %"
+    window.bringSubviewToFront(hud)
+    UIView.animate(withDuration: 0.2, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
+      hud.alpha = 1
+      hud.transform = .identity
+    }
+    hideTask?.cancel()
+    hideTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: 1_600_000_000)
+      guard !Task.isCancelled else { return }
+      self?.hide()
+    }
+  }
+
+  func hide() {
+    hideTask?.cancel()
+    hideTask = nil
+    guard let hud = container, hud.superview != nil else { return }
+    UIView.animate(withDuration: 0.3, delay: 0, options: [.beginFromCurrentState, .curveEaseIn], animations: {
+      hud.alpha = 0
+      hud.transform = CGAffineTransform(translationX: 0, y: -12)
+    }, completion: { done in
+      if done, hud.alpha == 0 { hud.removeFromSuperview() }
+    })
+  }
+
+  private func make() -> UIVisualEffectView {
+    let hud = UIVisualEffectView(effect: UIBlurEffect(style: .systemThickMaterial))
+    hud.translatesAutoresizingMaskIntoConstraints = false
+    hud.layer.cornerRadius = 24
+    hud.layer.cornerCurve = .continuous
+    hud.clipsToBounds = true
+    hud.isUserInteractionEnabled = false
+    hud.isAccessibilityElement = true
+
+    icon.tintColor = .label
+    icon.contentMode = .scaleAspectFit
+    icon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold)
+    nameLabel.font = .preferredFont(forTextStyle: .caption1)
+    nameLabel.adjustsFontForContentSizeCategory = true
+    nameLabel.textColor = .secondaryLabel
+    nameLabel.lineBreakMode = .byTruncatingTail
+    bar.progressTintColor = .label
+    bar.trackTintColor = UIColor.label.withAlphaComponent(0.15)
+
+    let texts = UIStackView(arrangedSubviews: [nameLabel, bar])
+    texts.axis = .vertical
+    texts.spacing = 5
+    let row = UIStackView(arrangedSubviews: [icon, texts])
+    row.alignment = .center
+    row.spacing = 12
+    row.translatesAutoresizingMaskIntoConstraints = false
+    hud.contentView.addSubview(row)
+    NSLayoutConstraint.activate([
+      icon.widthAnchor.constraint(equalToConstant: 26),
+      row.topAnchor.constraint(equalTo: hud.contentView.topAnchor, constant: 10),
+      row.bottomAnchor.constraint(equalTo: hud.contentView.bottomAnchor, constant: -10),
+      row.leadingAnchor.constraint(equalTo: hud.contentView.leadingAnchor, constant: 16),
+      row.trailingAnchor.constraint(equalTo: hud.contentView.trailingAnchor, constant: -18),
+      hud.heightAnchor.constraint(greaterThanOrEqualToConstant: 48),
+    ])
+    container = hud
+    return hud
   }
 }
 
@@ -1276,8 +1552,13 @@ final class BlackboxPlayerVC: UIViewController, MusicPlayable, RatingViewDelegat
   private let lyricsButton = UIButton(type: .system)
   private let queueButton = UIButton(type: .system)
   private let sleepButton = UIButton(type: .system)
+  private let volumeSlider = UISlider()
+
+  /// the volume buttons show their own HUD only while the player is not visible
+  static var isShowing = false
 
   private var isScrubbing = false
+  private var isDraggingVolume = false
   private var lastArtworkKey: String?
   private var appDelegateRef: AppDelegate { UIApplication.shared.delegate as! AppDelegate }
   private var player: PlayerFacade { appDelegateRef.player }
@@ -1339,6 +1620,16 @@ final class BlackboxPlayerVC: UIViewController, MusicPlayable, RatingViewDelegat
   }
 
   private var coverMaxHeight: NSLayoutConstraint?
+
+  override func viewWillAppear(_ animated: Bool) {
+    super.viewWillAppear(animated)
+    Self.isShowing = true
+  }
+
+  override func viewDidDisappear(_ animated: Bool) {
+    super.viewDidDisappear(animated)
+    Self.isShowing = false
+  }
 
   override func viewDidLayoutSubviews() {
     super.viewDidLayoutSubviews()
@@ -1413,6 +1704,25 @@ final class BlackboxPlayerVC: UIViewController, MusicPlayable, RatingViewDelegat
       self.player.setRepeatMode(self.player.repeatMode.nextMode)
     }, for: .touchUpInside)
 
+    // volume of the connected FireTV / Echo Show (only visible while the iPhone works as a remote)
+    volumeSlider.minimumTrackTintColor = .white
+    volumeSlider.maximumTrackTintColor = UIColor.white.withAlphaComponent(0.3)
+    volumeSlider.minimumValueImage = UIImage(systemName: "speaker.fill")
+    volumeSlider.maximumValueImage = UIImage(systemName: "speaker.wave.3.fill")
+    volumeSlider.tintColor = UIColor.white.withAlphaComponent(0.7)
+    volumeSlider.accessibilityLabel = T("Lautstärke")
+    volumeSlider.isHidden = true
+    volumeSlider.addAction(UIAction { [weak self] _ in self?.isDraggingVolume = true }, for: .touchDown)
+    volumeSlider.addAction(UIAction { [weak self] _ in
+      guard let self else { return }
+      RemoteSession.shared.setVolume(Double(self.volumeSlider.value))
+    }, for: .valueChanged)
+    volumeSlider.addAction(UIAction { [weak self] _ in
+      guard let self else { return }
+      self.isDraggingVolume = false
+      RemoteVolumeButtons.shared.userSetVolume(Double(self.volumeSlider.value))
+    }, for: [.touchUpInside, .touchUpOutside, .touchCancel])
+
     symbol(devicesButton, "airplayaudio", size: 20, label: T("Wiedergabegerät"))
     devicesButton.addAction(UIAction { [weak self] _ in self?.showDevices() }, for: .touchUpInside)
     symbol(settingsButton, "gearshape.fill", size: 20, label: T("Schnelleinstellungen"))
@@ -1453,7 +1763,7 @@ final class BlackboxPlayerVC: UIViewController, MusicPlayable, RatingViewDelegat
     let coverRow = UIView()
     coverRow.addSubview(coverView)
     coverView.translatesAutoresizingMaskIntoConstraints = false
-    let stack = UIStackView(arrangedSubviews: [coverRow, titleLabel, artistLabel, ratingRow, slider, timeRow, transport, bottom])
+    let stack = UIStackView(arrangedSubviews: [coverRow, titleLabel, artistLabel, ratingRow, slider, timeRow, transport, volumeSlider, bottom])
     stack.axis = .vertical
     stack.spacing = 10
     stack.setCustomSpacing(26, after: coverRow)
@@ -1463,6 +1773,7 @@ final class BlackboxPlayerVC: UIViewController, MusicPlayable, RatingViewDelegat
     stack.setCustomSpacing(4, after: slider)
     stack.setCustomSpacing(22, after: timeRow)
     stack.setCustomSpacing(28, after: transport)
+    stack.setCustomSpacing(22, after: volumeSlider)
     stack.translatesAutoresizingMaskIntoConstraints = false
     scroll.translatesAutoresizingMaskIntoConstraints = false
     scroll.alwaysBounceVertical = false
@@ -1551,6 +1862,13 @@ final class BlackboxPlayerVC: UIViewController, MusicPlayable, RatingViewDelegat
     }
 
     refreshTime(np)
+
+    let remoteVolume = np.isRemote ? RemoteSession.shared.volume : nil
+    volumeSlider.isHidden = remoteVolume == nil
+    if let remoteVolume, !isDraggingVolume {
+      volumeSlider.setValue(Float(remoteVolume), animated: false)
+      volumeSlider.accessibilityValue = "\(Int((remoteVolume * 100).rounded())) %"
+    }
 
     let artKey = (np.coverArtId ?? "") + (np.playable?.id ?? "")
     if artKey != lastArtworkKey {

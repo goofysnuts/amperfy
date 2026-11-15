@@ -827,6 +827,7 @@ enum BBTranslationTable {
     ("Favorit", "Favorite"),
     ("Mehr", "More"),
     ("Wiedergabegerät", "Playback device"),
+    ("Lautstärke", "Volume"),
     ("Schnelleinstellungen", "Quick settings"),
     ("Songtext", "Lyrics"),
     ("Wiedergabeliste", "Queue"),

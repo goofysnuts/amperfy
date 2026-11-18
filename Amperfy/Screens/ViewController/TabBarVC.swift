@@ -2283,6 +2283,9 @@ final class PlayQueueSync: MusicPlayable {
 
   private var suppressed: Bool { Date() < suppressUntil }
 
+  /// gerade hier eine neue Warteschlange gewählt? Dann gewinnt die lokale.
+  private var localQueueIsNewer: Bool { Date().timeIntervalSince(queueChangedAt) < 5 }
+
   func start() {
     if !registered {
       registered = true
@@ -2359,7 +2362,7 @@ final class PlayQueueSync: MusicPlayable {
     Task { @MainActor in
       defer { self.busy = false }
       guard let r = await self.fetch() else { return }
-      if self.isForeign(r) {
+      if self.isForeign(r), !self.localQueueIsNewer {
         if self.player.isPlaying {
           // anderes Gerät hat übernommen -> hier pausieren und dessen Warteschlange übernehmen
           self.lastSeenChanged = r.changed
@@ -2384,7 +2387,7 @@ final class PlayQueueSync: MusicPlayable {
     let ids = prev.map(\.id) + [current.id] + next.prefix(300).map(\.id)
     let position = player.elapsedTime
     lastSave = Date()
-    if check, let r = await fetch(), isForeign(r) {
+    if check, !localQueueIsNewer, let r = await fetch(), isForeign(r) {
       lastSeenChanged = r.changed
       if player.isPlaying { await adopt(r, play: false) }
       return

@@ -15,7 +15,7 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleDisplayName</key>
-	<string>Blackbox</string>
+	<string>Duffel Bag</string>
 	<key>CFBundleName</key>
 	<string>$(PRODUCT_NAME)</string>
 	<key>CFBundlePackageType</key>
@@ -66,7 +66,7 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Blackbox sucht im lokalen Netzwerk nach deinem FireTV, um die Musik dort fernzusteuern.</string>
+	<string>Duffel Bag sucht im lokalen Netzwerk nach deinem FireTV, um die Musik dort fernzusteuern.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_blackbox._tcp</string>

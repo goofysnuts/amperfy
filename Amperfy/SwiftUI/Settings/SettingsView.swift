@@ -207,7 +207,7 @@ struct BlackboxSettingsSections: View {
               let presenter = topViewController() else { return }
         HomeVC.presentSectionEditor(from: presenter, accountInfo: active)
       }
-    }, footer: T("Ohne eigene Akzentfarbe gilt die Theme-Farbe des Kontos."), header: "Blackbox")
+    }, footer: T("Ohne eigene Akzentfarbe gilt die Theme-Farbe des Kontos."), header: "Duffel Bag")
 
     SettingsSection(content: {
       Picker(T("Sprache"), selection: $language) {
@@ -463,7 +463,7 @@ struct BlackboxRequestClient: Sendable {
   @discardableResult
   func request(kind: String, id: String, replace: Bool = false) async throws -> BBRRequest {
     try await send("/api/requests", method: "POST",
-                   body: ["kind": kind, "id": id, "requestedBy": "Blackbox iOS", "replace": replace ? "true" : "false"])
+                   body: ["kind": kind, "id": id, "requestedBy": "Duffel Bag iOS", "replace": replace ? "true" : "false"])
   }
 
   func retry(_ id: Int) async throws { let _: BBRRequest = try await send("/api/requests/\(id)/retry", method: "POST") }

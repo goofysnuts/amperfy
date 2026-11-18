@@ -20,6 +20,7 @@
 //
 
 import AmperfyKit
+import AVFoundation
 import AVKit
 import DominantColors
 import MediaPlayer
@@ -647,7 +648,7 @@ final class FireTVRemoteVC: UIViewController {
     hintLabel.textColor = .secondaryLabel
     hintLabel.numberOfLines = 0
     hintLabel.textAlignment = .center
-    hintLabel.text = T("Der FireTV muss an sein (FireLauncher) oder Blackbox geöffnet (gleiches WLAN).")
+    hintLabel.text = T("Der FireTV muss an sein (FireLauncher) oder Duffel Bag geöffnet (gleiches WLAN).")
 
     let timeRow = UIStackView(arrangedSubviews: [elapsedLabel, remainingLabel])
     timeRow.distribution = .fillEqually
@@ -891,6 +892,7 @@ final class RemoteSession: PlayerRemoteRedirect {
     status = nil
     deviceName = nil
     PlayerRemote.redirect = nil
+    RemoteLockScreen.shared.stop()
     post()
   }
 
@@ -912,6 +914,8 @@ final class RemoteSession: PlayerRemoteRedirect {
     guard let client else { return }
     status = try? await client.status()
     RemoteVolumeButtons.shared.remoteVolumeChanged(status?.volume)
+    // Sperrbildschirm/Kontrollzentrum zeigen das gesteuerte Gerät
+    if self.client != nil { RemoteLockScreen.shared.update(status: status) }
     post()
   }
 
@@ -991,6 +995,8 @@ final class RemoteSession: PlayerRemoteRedirect {
 
   func remoteCommand(_ action: String, value: Double?) {
     guard let client else { return }
+    // Taste auf dem Sperrbildschirm: App wach halten, bis der neue Status da ist
+    RemoteLockScreen.shared.keepAlive()
     Task { @MainActor in
       try? await client.control(action, value: value)
       await refresh()
@@ -2037,13 +2043,13 @@ final class DevicePickerVC: UITableViewController {
   override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
     switch section {
     case 0: return nil
-    case 1: return T("Blackbox im Netzwerk")
+    case 1: return T("Duffel Bag im Netzwerk")
     default: return "AirPlay & Bluetooth"
     }
   }
 
   override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
-    section == 1 ? "Solange ein FireTV gewählt ist, steuert das iPhone nur noch den FireTV – es spielt selbst nichts ab. Der FireTV muss nur an sein (FireLauncher) – ohne Launcher muss Blackbox auf dem FireTV geöffnet sein." : nil
+    section == 1 ? "Solange ein FireTV gewählt ist, steuert das iPhone nur noch den FireTV – es spielt selbst nichts ab. Der FireTV muss nur an sein (FireLauncher) – ohne Launcher muss Duffel Bag auf dem FireTV geöffnet sein." : nil
   }
 
   override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
@@ -2124,7 +2130,7 @@ final class DevicePickerVC: UITableViewController {
   }
 
   private func askForHost() {
-    let alert = UIAlertController(title: T("FireTV-Adresse"), message: T("Steht auf dem FireTV in Blackbox unter Einstellungen."), preferredStyle: .alert)
+    let alert = UIAlertController(title: T("FireTV-Adresse"), message: T("Steht auf dem FireTV in Duffel Bag unter Einstellungen."), preferredStyle: .alert)
     alert.addTextField {
       $0.keyboardType = .numbersAndPunctuation
       $0.text = FireTVClient.savedHost
@@ -2195,14 +2201,14 @@ struct BlackboxQuickSettingsView: View {
         Text(T("Wenn die Warteschlange endet, laufen ähnliche Titel weiter (Radio)."))
       }
       Section {
-        Toggle(T("Wiedergabeliste geräteübergreifend synchronisieren"), isOn: $syncQueue)
+        Toggle(T("Eine Warteschlange für alle Geräte"), isOn: $syncQueue)
           .onChange(of: syncQueue) { _, v in PlayQueueSync.isEnabled = v }
         Button(T("Wiedergabe von anderem Gerät fortsetzen")) {
           Task { @MainActor in resumeMessage = await PlayQueueSync.resume() }
         }
         if let resumeMessage { Text(resumeMessage).font(.footnote).foregroundStyle(.secondary) }
       } footer: {
-        Text(T("Speichert Warteschlange und Position auf dem Server (auch der FireTV nutzt das), damit du auf einem anderen Gerät weiterhören kannst."))
+        Text(T("iPhone, FireTV und Echo Show teilen sich Warteschlange und Position (über Navidrome). Startest du auf einem anderen Gerät, pausiert das bisherige und übernimmt dort, wo du warst."))
       }
       Section("Transcoding") {
         Picker(T("WLAN"), selection: $wifi) {
@@ -2218,29 +2224,51 @@ struct BlackboxQuickSettingsView: View {
   }
 }
 
-// MARK: - PlayQueueSync
+// MARK: - PlayQueueSync (Duffel Bag)
 
-/// Saves the play queue on the server (Subsonic savePlayQueue) and resumes it on another device.
+/// EINE Warteschlange für alle Geräte (iPhone, FireTV, Echo Show) über die Play-Queue von Navidrome
+/// (savePlayQueue/getPlayQueue). Jedes Gerät meldet sich mit eigener Client-Kennung (changedBy).
+/// Verhalten wie Spotify Connect:
+///  - Das spielende Gerät speichert Warteschlange + Position (Titelwechsel, Änderungen, Pause, alle 5 s).
+///  - Startet ein anderes Gerät, pausiert das iPhone und übernimmt dessen Warteschlange.
+///  - Play auf dem iPhone holt vorher den neuesten Stand und setzt an derselben Stelle fort.
+///  - Ist das iPhone nur Fernbedienung (Gerät gewählt), synchronisiert das gesteuerte Gerät selbst.
 @MainActor
 final class PlayQueueSync: MusicPlayable {
   static let shared = PlayQueueSync()
   private static let key = "blackbox.syncPlayQueue"
-  private var lastSave = Date.distantPast
-  private var registered = false
-  private var appDelegateRef: AppDelegate { UIApplication.shared.delegate as! AppDelegate }
 
-  static var isEnabled: Bool {
-    get { UserDefaults.standard.bool(forKey: key) }
-    set {
-      UserDefaults.standard.set(newValue, forKey: key)
-      if newValue { shared.start(); shared.save(force: true) }
-    }
+  struct Remote {
+    let ids: [String]
+    let current: String?
+    let position: Double
+    let changed: String
+    let changedBy: String
   }
 
-  func start() {
-    guard !registered else { return }
-    registered = true
-    appDelegateRef.player.addNotifier(notifier: self)
+  static let clientId: String = {
+    let id = UIDevice.current.identifierForVendor?.uuidString.prefix(4) ?? "0000"
+    return "DuffelBag-iPhone-\(id)"
+  }()
+
+  private var registered = false
+  private var timer: Timer?
+  private var lastSave = Date.distantPast
+  private var lastSeenChanged: String?
+  private var suppressUntil = Date.distantPast
+  private var queueChangedAt = Date.distantPast
+  private var busy = false
+  private var saveToken = 0
+  private var appDelegateRef: AppDelegate { UIApplication.shared.delegate as! AppDelegate }
+  private var player: PlayerFacade { appDelegateRef.player }
+
+  /// Standard: an
+  static var isEnabled: Bool {
+    get { UserDefaults.standard.object(forKey: key) as? Bool ?? true }
+    set {
+      UserDefaults.standard.set(newValue, forKey: key)
+      if newValue { shared.start() } else { shared.stopTimer() }
+    }
   }
 
   private var api: BackendProxy? {
@@ -2248,69 +2276,348 @@ final class PlayQueueSync: MusicPlayable {
     return appDelegateRef.getMeta(info).backendApi
   }
 
-  func save(force: Bool = false) {
-    guard Self.isEnabled, !RemoteSession.shared.isRemoteActive else { return }
-    guard force || Date().timeIntervalSince(lastSave) > 15 else { return }
-    let player = appDelegateRef.player
-    guard let current = player.currentlyPlaying, let api else { return }
-    lastSave = Date()
+  /// nur, wenn das iPhone selbst spielt (nicht als Fernbedienung)
+  private var active: Bool {
+    Self.isEnabled && !RemoteSession.shared.isRemoteActive && player.playerMode == .music
+  }
+
+  private var suppressed: Bool { Date() < suppressUntil }
+
+  func start() {
+    if !registered {
+      registered = true
+      player.addNotifier(notifier: self)
+      NotificationCenter.default.addObserver(
+        forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+      ) { _ in
+        Task { @MainActor in PlayQueueSync.shared.poll() }
+      }
+    }
+    scheduleTimer(after: 1.5)
+  }
+
+  private func stopTimer() {
+    timer?.invalidate()
+    timer = nil
+  }
+
+  private func scheduleTimer(after interval: TimeInterval? = nil) {
+    timer?.invalidate()
+    let next = interval ?? (player.isPlaying ? 5 : 10)
+    timer = Timer.scheduledTimer(withTimeInterval: next, repeats: false) { _ in
+      Task { @MainActor in
+        let sync = PlayQueueSync.shared
+        guard PlayQueueSync.isEnabled else { return }
+        sync.poll()
+        sync.scheduleTimer()
+      }
+    }
+  }
+
+  // MARK: Server
+
+  private func request(_ action: String, _ query: [URLQueryItem]) async -> URLRequest? {
+    guard let api,
+          let url = try? await api.generateUrl(forAction: action, query: query),
+          var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+    else { return nil }
+    // eigene Client-Kennung -> Navidrome speichert sie als changedBy
+    comps.queryItems = (comps.queryItems ?? []).filter { $0.name != "c" } + [URLQueryItem(name: "c", value: Self.clientId)]
+    guard let final = comps.url else { return nil }
+    var req = URLRequest(url: final)
+    req.timeoutInterval = 10
+    for (k, v) in api.httpHeaders { req.setValue(v, forHTTPHeaderField: k) }
+    return req
+  }
+
+  private func fetch() async -> Remote? {
+    guard let req = await request("getPlayQueue", [URLQueryItem(name: "f", value: "json")]),
+          let result = try? await URLSession.shared.data(for: req),
+          let json = try? JSONSerialization.jsonObject(with: result.0) as? [String: Any],
+          let response = json["subsonic-response"] as? [String: Any],
+          let queue = response["playQueue"] as? [String: Any]
+    else { return nil }
+    let entries: [[String: Any]] = (queue["entry"] as? [[String: Any]])
+      ?? ((queue["entry"] as? [String: Any]).map { [$0] } ?? [])
+    return Remote(
+      ids: entries.compactMap { $0["id"].map { "\($0)" } },
+      current: queue["current"].map { "\($0)" },
+      position: ((queue["position"] as? NSNumber)?.doubleValue ?? 0) / 1000,
+      changed: queue["changed"] as? String ?? "",
+      changedBy: queue["changedBy"] as? String ?? ""
+    )
+  }
+
+  private func isForeign(_ r: Remote) -> Bool {
+    !r.changedBy.isEmpty && r.changedBy != Self.clientId && !r.changed.isEmpty && r.changed != lastSeenChanged
+  }
+
+  /// Regelmäßig: fremde Übernahme erkennen bzw. eigene Position speichern
+  func poll() {
+    guard active, !busy else { return }
+    busy = true
+    Task { @MainActor in
+      defer { self.busy = false }
+      guard let r = await self.fetch() else { return }
+      if self.isForeign(r) {
+        if self.player.isPlaying {
+          // anderes Gerät hat übernommen -> hier pausieren und dessen Warteschlange übernehmen
+          self.lastSeenChanged = r.changed
+          await self.adopt(r, play: false)
+        } else if UIApplication.shared.applicationState == .active,
+                  !AVAudioSession.sharedInstance().isOtherAudioPlaying {
+          // pausiert und sichtbar: Warteschlange angleichen (stört keine andere Audio-App)
+          self.lastSeenChanged = r.changed
+          await self.adopt(r, play: false)
+        }
+      } else if self.player.isPlaying, Date().timeIntervalSince(self.lastSave) >= 5 {
+        await self.save(check: false)
+      }
+    }
+  }
+
+  private func save(check: Bool, force: Bool = false) async {
+    guard active, force || !suppressed else { return }
+    guard let current = player.currentlyPlaying, current.asSong != nil else { return }
     let prev = player.getAllPrevQueueItems().suffix(100)
     let next = player.getAllUserQueueItems() + player.getAllNextQueueItems()
     let ids = prev.map(\.id) + [current.id] + next.prefix(300).map(\.id)
+    let position = player.elapsedTime
+    lastSave = Date()
+    if check, let r = await fetch(), isForeign(r) {
+      lastSeenChanged = r.changed
+      if player.isPlaying { await adopt(r, play: false) }
+      return
+    }
     var query = ids.map { URLQueryItem(name: "id", value: $0) }
     query.append(URLQueryItem(name: "current", value: current.id))
-    query.append(URLQueryItem(name: "position", value: String(Int(player.elapsedTime * 1000))))
-    Task {
-      guard let url = try? await api.generateUrl(forAction: "savePlayQueue", query: query) else { return }
-      var req = URLRequest(url: url)
-      for (k, v) in api.httpHeaders { req.setValue(v, forHTTPHeaderField: k) }
-      _ = try? await URLSession.shared.data(for: req)
+    query.append(URLQueryItem(name: "position", value: String(Int(position * 1000))))
+    guard let req = await request("savePlayQueue", query) else { return }
+    _ = try? await URLSession.shared.data(for: req)
+  }
+
+  private func saveSoon() {
+    guard active, !suppressed else { return }
+    saveToken += 1
+    let token = saveToken
+    Task { @MainActor in
+      try? await Task.sleep(nanoseconds: 600_000_000)
+      guard token == self.saveToken else { return }
+      await self.save(check: true)
     }
   }
 
-  /// Loads the queue saved by another device and plays it here (or on the connected FireTV).
-  static func resume() async -> String {
-    let delegate = UIApplication.shared.delegate as! AppDelegate
-    guard let info = delegate.storage.settings.accounts.active else { return T("Kein Konto aktiv.") }
-    let api = delegate.getMeta(info).backendApi
-    guard let url = try? await api.generateUrl(forAction: "getPlayQueue", query: [URLQueryItem(name: "f", value: "json")]) else {
-      return T("Vom Server nicht unterstützt.")
+  /// Titel der fremden Warteschlange aus der Mediathek holen (fehlende Alben werden nachgeladen)
+  private func songs(for r: Remote) async -> [Song] {
+    guard let info = appDelegateRef.storage.settings.accounts.active else { return [] }
+    let library = appDelegateRef.storage.main.library
+    let account = library.getAccount(info: info)
+    var found = r.ids.compactMap { library.getSong(for: account, id: $0) }
+    if found.count < r.ids.count {
+      // Album-IDs der fehlenden Titel stehen nicht in der Mediathek -> einzeln nachladen
+      let missing = r.ids.filter { id in !found.contains { $0.id == id } }
+      let syncer = appDelegateRef.getMeta(info).librarySyncer
+      var syncedAlbums = Set<String>()
+      for id in missing.prefix(60) {
+        if let albumId = await albumId(ofSong: id), !syncedAlbums.contains(albumId),
+           let album = library.getAlbum(for: account, id: albumId, isDetailFaultResolution: true) {
+          syncedAlbums.insert(albumId)
+          try? await syncer.sync(album: album)
+        }
+      }
+      found = r.ids.compactMap { library.getSong(for: account, id: $0) }
     }
-    var req = URLRequest(url: url)
-    for (k, v) in api.httpHeaders { req.setValue(v, forHTTPHeaderField: k) }
-    guard let result = try? await URLSession.shared.data(for: req),
+    return found
+  }
+
+  /// Album-ID eines Titels vom Server (getSong)
+  private func albumId(ofSong id: String) async -> String? {
+    guard let req = await request("getSong", [URLQueryItem(name: "id", value: id), URLQueryItem(name: "f", value: "json")]),
+          let result = try? await URLSession.shared.data(for: req),
           let json = try? JSONSerialization.jsonObject(with: result.0) as? [String: Any],
           let response = json["subsonic-response"] as? [String: Any],
-          let queue = response["playQueue"] as? [String: Any],
-          let entries = queue["entry"] as? [[String: Any]], !entries.isEmpty
-    else { return T("Keine gespeicherte Wiedergabeliste gefunden.") }
-    let account = delegate.storage.main.library.getAccount(info: info)
-    let songs = entries.compactMap { $0["id"] as? String }.compactMap {
-      delegate.storage.main.library.getSong(for: account, id: $0)
-    }
-    guard !songs.isEmpty else { return T("Die Titel sind in der Mediathek noch nicht synchronisiert.") }
-    let current = queue["current"].map { "\($0)" }
-    let index = songs.firstIndex(where: { $0.id == current }) ?? 0
-    let position = (queue["position"] as? Double ?? Double(queue["position"] as? Int ?? 0)) / 1000
-    delegate.player.play(context: PlayContext(name: "Fortgesetzt", index: index, playables: songs))
-    if position > 1 {
-      try? await Task.sleep(nanoseconds: 700_000_000)
-      delegate.player.seek(toSecond: position)
-    }
-    let by = (queue["changedBy"] as? String).map { " (von \($0))" } ?? ""
-    return T("Fortgesetzt: \(songs[index].title)\(by)")
+          let song = response["song"] as? [String: Any]
+    else { return nil }
+    return song["albumId"] as? String
   }
 
-  func didStartPlayingFromBeginning() { save(force: true) }
-  func didStartPlaying() {}
-  func didPause() { save(force: true) }
+  /// Warteschlange eines anderen Geräts übernehmen
+  private func adopt(_ r: Remote, play: Bool) async {
+    guard !r.ids.isEmpty else { return }
+    suppressUntil = Date().addingTimeInterval(4)
+    if !play, player.isPlaying { player.pause() }
+    // gleiche Warteschlange und gleicher Titel -> nur Position angleichen
+    let local = (player.getAllPrevQueueItems() + (player.currentlyPlaying.map { [$0] } ?? [])
+      + player.getAllUserQueueItems() + player.getAllNextQueueItems()).map(\.id)
+    if local == r.ids, player.currentlyPlaying?.id == r.current {
+      if abs(player.elapsedTime - r.position) > 3 { player.seek(toSecond: r.position) }
+      if play { player.play() }
+      suppressUntil = Date().addingTimeInterval(3)
+      return
+    }
+    let list = await songs(for: r)
+    guard !list.isEmpty else { return }
+    let index = list.firstIndex { $0.id == r.current } ?? 0
+    suppressUntil = Date().addingTimeInterval(4)
+    player.play(context: PlayContext(name: "Duffel Bag", index: index, playables: list))
+    if !play { player.pause() }
+    if r.position > 1 {
+      try? await Task.sleep(nanoseconds: 700_000_000)
+      player.seek(toSecond: r.position)
+    }
+    suppressUntil = Date().addingTimeInterval(3)
+  }
+
+  /// „Wiedergabe von anderem Gerät fortsetzen“ (Einstellungen)
+  static func resume() async -> String {
+    let sync = shared
+    guard !RemoteSession.shared.isRemoteActive else { return T("Das iPhone steuert gerade ein anderes Gerät.") }
+    guard let r = await sync.fetch(), !r.ids.isEmpty else { return T("Keine gespeicherte Wiedergabeliste gefunden.") }
+    sync.lastSeenChanged = r.changed
+    await sync.adopt(r, play: true)
+    let by = r.changedBy.isEmpty ? "" : " (von \(r.changedBy))"
+    let title = sync.player.currentlyPlaying?.title ?? ""
+    return T("Fortgesetzt: \(title)\(by)")
+  }
+
+  // MARK: MusicPlayable
+
+  /// Wiedergabe auf dem iPhone gestartet: neue Warteschlange -> speichern (übernehmen);
+  /// Fortsetzen -> erst den neuesten Stand eines anderen Geräts holen
+  func didStartPlaying() {
+    guard active, !suppressed else { return }
+    if Date().timeIntervalSince(queueChangedAt) < 4 {
+      Task { @MainActor in await self.save(check: false, force: true) }
+      return
+    }
+    Task { @MainActor in
+      if let r = await self.fetch(), self.isForeign(r) {
+        self.lastSeenChanged = r.changed
+        await self.adopt(r, play: true)
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+      }
+      await self.save(check: false, force: true)
+    }
+    scheduleTimer()
+  }
+
+  func didStartPlayingFromBeginning() { saveSoon() }
+  func didPause() { saveSoon() }
   func didStopPlaying() {}
-  func didElapsedTimeChange() { save() }
-  func didPlaylistChange() { save(force: true) }
+  func didElapsedTimeChange() {}
+  func didLyricsTimeChange(time: CMTime) {}
+  func didPlaylistChange() {
+    guard !suppressed else { return }
+    queueChangedAt = Date()
+    saveSoon()
+  }
   func didArtworkChange() {}
+  func didNowPlayingInfoChange() {}
   func didShuffleChange() {}
   func didRepeatChange() {}
   func didPlaybackRateChange() {}
+}
+
+// MARK: - RemoteLockScreen (Duffel Bag)
+
+/// Steuert das iPhone ein anderes Gerät (z. B. Echo Show), erscheint die Wiedergabe trotzdem auf dem
+/// Sperrbildschirm / im Kontrollzentrum – mit Cover, Fortschritt, Play/Pause, Vor/Zurück, Spulen und
+/// Lautstärke, wie bei Musik auf dem iPhone. iOS zeigt das nur für Apps mit aktiver Audio-Wiedergabe:
+/// solange das Gerät spielt, läuft deshalb lautlose Stille (hält auch die Aktualisierung im Hintergrund am Leben).
+/// Die Tasten landen über den PlayerFacade-Redirect beim gesteuerten Gerät.
+@MainActor
+final class RemoteLockScreen {
+  static let shared = RemoteLockScreen()
+
+  private var silence: AVAudioPlayer?
+  private var artwork: MPMediaItemArtwork?
+  private var artworkKey: String?
+
+  /// kurz Stille starten, z. B. nach einer Taste auf dem Sperrbildschirm (App bleibt wach, bis der Status da ist)
+  func keepAlive() {
+    startSilence()
+  }
+
+  func update(status s: FireTVStatus?) {
+    let playing = s?.playing ?? false
+    if playing { startSilence() } else { silence?.pause() }
+
+    var info: [String: Any] = [
+      MPMediaItemPropertyTitle: s?.title ?? "Duffel Bag",
+      MPMediaItemPropertyArtist: s?.artist ?? (RemoteSession.shared.deviceName ?? ""),
+      MPMediaItemPropertyAlbumTitle: s?.album ?? "",
+      MPMediaItemPropertyPlaybackDuration: s?.duration ?? 0,
+      MPNowPlayingInfoPropertyElapsedPlaybackTime: s?.position ?? 0,
+      MPNowPlayingInfoPropertyPlaybackRate: playing ? 1.0 : 0.0,
+      MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
+      MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
+    ]
+    if let id = s?.songId { info[MPNowPlayingInfoPropertyExternalContentIdentifier] = id }
+    if let artwork, artworkKey == s?.coverArt { info[MPMediaItemPropertyArtwork] = artwork }
+    let center = MPNowPlayingInfoCenter.default()
+    center.nowPlayingInfo = info
+    center.playbackState = playing ? .playing : .paused
+
+    let cmd = MPRemoteCommandCenter.shared()
+    cmd.changeShuffleModeCommand.currentShuffleType = (s?.shuffle ?? false) ? .items : .off
+    cmd.changeRepeatModeCommand.currentRepeatType = { () -> MPRepeatType in
+      switch s?.repeatMode ?? 0 { case 1: return .one; case 2: return .all; default: return .off }
+    }()
+
+    loadArtwork(for: s)
+  }
+
+  func stop() {
+    silence?.stop()
+    silence = nil
+    artwork = nil
+    artworkKey = nil
+    MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    MPNowPlayingInfoCenter.default().playbackState = .stopped
+  }
+
+  private func loadArtwork(for s: FireTVStatus?) {
+    guard let key = s?.coverArt, key != artworkKey else { return }
+    artworkKey = key
+    artwork = nil
+    BlackboxNowPlaying.current().loadArtwork { [weak self] image in
+      guard let self, let image, self.artworkKey == key else { return }
+      let concurrentSafe = image
+      self.artwork = MPMediaItemArtwork(boundsSize: concurrentSafe.size, requestHandler: { @Sendable _ in concurrentSafe })
+      var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+      info[MPMediaItemPropertyArtwork] = self.artwork
+      MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+  }
+
+  private func startSilence() {
+    if let silence {
+      if !silence.isPlaying { silence.play() }
+      return
+    }
+    try? AVAudioSession.sharedInstance().setActive(true)
+    guard let p = try? AVAudioPlayer(data: Self.silentWav()) else { return }
+    p.numberOfLoops = -1
+    p.volume = 0
+    p.prepareToPlay()
+    p.play()
+    silence = p
+  }
+
+  /// 1 s Stille (8 kHz, 16 bit, mono) als WAV
+  private static func silentWav() -> Data {
+    let sampleRate: UInt32 = 8000
+    let samples = Data(count: Int(sampleRate) * 2)
+    var d = Data()
+    func u32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }
+    func u16(_ v: UInt16) { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }
+    d.append(contentsOf: Array("RIFF".utf8)); u32(36 + UInt32(samples.count))
+    d.append(contentsOf: Array("WAVE".utf8))
+    d.append(contentsOf: Array("fmt ".utf8)); u32(16); u16(1); u16(1); u32(sampleRate); u32(sampleRate * 2); u16(2); u16(16)
+    d.append(contentsOf: Array("data".utf8)); u32(UInt32(samples.count))
+    d.append(samples)
+    return d
+  }
 }
 
 // MARK: - Cover colored background for album / playlist details (Blackbox)

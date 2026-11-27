@@ -358,7 +358,7 @@ public class GenreArtistsFetchedResultsController: BasicFetchedResultsController
         AbstractLibraryEntityMO.excludeRemoteDeleteFetchPredicate,
         coreDataCompanion.library.getFetchPredicate(onlyCachedArtists: true),
       ]),
-      coreDataCompanion.library.getFetchPredicate(forGenre: genre),
+      coreDataCompanion.library.getFetchPredicate(forGenreArtists: genre),
     ])
     fetchRequest.relationshipKeyPathsForPrefetching = ArtistMO.relationshipKeyPathsForPrefetching
     fetchRequest.returnsObjectsAsFaults = false
@@ -376,7 +376,7 @@ public class GenreArtistsFetchedResultsController: BasicFetchedResultsController
           AbstractLibraryEntityMO.excludeRemoteDeleteFetchPredicate,
           coreDataCompanion.library.getFetchPredicate(onlyCachedArtists: true),
         ]),
-        coreDataCompanion.library.getFetchPredicate(forGenre: genre),
+        coreDataCompanion.library.getFetchPredicate(forGenreArtists: genre),
         coreDataCompanion.library.getFetchPredicate(onlyCachedArtists: onlyCached),
         ArtistMO.getIdentifierBasedSearchPredicate(searchText: searchText),
       ])
@@ -404,7 +404,7 @@ public class GenreAlbumsFetchedResultsController: BasicFetchedResultsController<
         AbstractLibraryEntityMO.excludeRemoteDeleteFetchPredicate,
         coreDataCompanion.library.getFetchPredicate(onlyCachedAlbums: true),
       ]),
-      coreDataCompanion.library.getFetchPredicate(forGenre: genre),
+      coreDataCompanion.library.getFetchPredicate(forGenreAlbums: genre),
     ])
     fetchRequest.relationshipKeyPathsForPrefetching = AlbumMO.relationshipKeyPathsForPrefetching
     fetchRequest.returnsObjectsAsFaults = false
@@ -422,7 +422,7 @@ public class GenreAlbumsFetchedResultsController: BasicFetchedResultsController<
           AbstractLibraryEntityMO.excludeRemoteDeleteFetchPredicate,
           coreDataCompanion.library.getFetchPredicate(onlyCachedAlbums: true),
         ]),
-        coreDataCompanion.library.getFetchPredicate(forGenre: genre),
+        coreDataCompanion.library.getFetchPredicate(forGenreAlbums: genre),
         coreDataCompanion.library.getFetchPredicate(onlyCachedAlbums: onlyCached),
         ArtistMO.getIdentifierBasedSearchPredicate(searchText: searchText),
       ])
@@ -447,7 +447,7 @@ public class GenreSongsFetchedResultsController: BasicFetchedResultsController<S
     let fetchRequest = SongMO.alphabeticSortedFetchRequest
     fetchRequest.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
       SongMO.excludeServerDeleteUncachedSongsFetchPredicate,
-      coreDataCompanion.library.getFetchPredicate(forGenre: genre),
+      coreDataCompanion.library.getFetchPredicate(forGenreSongs: genre),
     ])
     fetchRequest.relationshipKeyPathsForPrefetching = SongMO.relationshipKeyPathsForPrefetching
     fetchRequest.returnsObjectsAsFaults = false
@@ -462,7 +462,7 @@ public class GenreSongsFetchedResultsController: BasicFetchedResultsController<S
     if !searchText.isEmpty || onlyCachedSongs {
       let predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
         SongMO.excludeServerDeleteUncachedSongsFetchPredicate,
-        coreDataCompanion.library.getFetchPredicate(forGenre: genre),
+        coreDataCompanion.library.getFetchPredicate(forGenreSongs: genre),
         SongMO.getIdentifierBasedSearchPredicate(searchText: searchText),
         coreDataCompanion.library.getFetchPredicate(onlyCachedSongs: onlyCachedSongs),
       ])

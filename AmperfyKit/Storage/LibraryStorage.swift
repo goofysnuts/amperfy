@@ -970,6 +970,34 @@ public class LibraryStorage: PlayableFileCachable {
     NSPredicate(format: "genre == %@", genre.managedObject.objectID)
   }
 
+  /// Duffel Bag: Alben eines Genres – als Hauptgenre gespeichert ODER laut Server (Mehrfach-Genres) dabei
+  func getFetchPredicate(forGenreAlbums genre: Genre) -> NSPredicate {
+    let ids = BlackboxGenreMembers.albumIds(genre: genre)
+    guard !ids.isEmpty, let account = genre.managedObject.account else { return getFetchPredicate(forGenre: genre) }
+    return NSCompoundPredicate(orPredicateWithSubpredicates: [
+      getFetchPredicate(forGenre: genre),
+      NSPredicate(format: "account == %@ AND id IN %@", account.objectID, ids),
+    ])
+  }
+
+  func getFetchPredicate(forGenreSongs genre: Genre) -> NSPredicate {
+    let ids = BlackboxGenreMembers.albumIds(genre: genre)
+    guard !ids.isEmpty, let account = genre.managedObject.account else { return getFetchPredicate(forGenre: genre) }
+    return NSCompoundPredicate(orPredicateWithSubpredicates: [
+      getFetchPredicate(forGenre: genre),
+      NSPredicate(format: "account == %@ AND album.id IN %@", account.objectID, ids),
+    ])
+  }
+
+  func getFetchPredicate(forGenreArtists genre: Genre) -> NSPredicate {
+    let ids = BlackboxGenreMembers.artistIds(genre: genre)
+    guard !ids.isEmpty, let account = genre.managedObject.account else { return getFetchPredicate(forGenre: genre) }
+    return NSCompoundPredicate(orPredicateWithSubpredicates: [
+      getFetchPredicate(forGenre: genre),
+      NSPredicate(format: "account == %@ AND id IN %@", account.objectID, ids),
+    ])
+  }
+
   func getFetchPredicate(forArtist artist: Artist) -> NSPredicate {
     NSPredicate(format: "artist == %@", artist.managedObject.objectID)
   }
@@ -3143,5 +3171,75 @@ public class LibraryStorage: PlayableFileCachable {
         context.rollback()
       }
     }
+  }
+}
+
+
+// MARK: - Duffel Bag: Genre-Zugehörigkeit vom Server (Mehrfach-Genres)
+
+/// Navidrome kennt mehrere Genres pro Album, die lokale Datenbank nur eines. Damit ein Genre nicht leer ist,
+/// obwohl der Server Alben dazu hat, merken wir uns die Album-/Interpreten-IDs je Genre (getAlbumList2 byGenre).
+public enum BlackboxGenreMembers {
+  private static let storeKey = "duffelbag.genreMembers"
+  nonisolated(unsafe) private static var memory: [String: [String: [String]]]? = nil
+
+  private static func key(_ genre: Genre) -> String {
+    (genre.managedObject.account?.serverUrl ?? "") + "|" + (genre.managedObject.account?.userHash ?? "")
+      + "|" + genre.name.lowercased()
+  }
+
+  private static var store: [String: [String: [String]]] {
+    get {
+      if let memory { return memory }
+      let loaded = UserDefaults.standard.dictionary(forKey: storeKey) as? [String: [String: [String]]] ?? [:]
+      memory = loaded
+      return loaded
+    }
+    set {
+      memory = newValue
+      UserDefaults.standard.set(newValue, forKey: storeKey)
+    }
+  }
+
+  public static func albumIds(genre: Genre) -> [String] { store[key(genre)]?["albums"] ?? [] }
+  public static func artistIds(genre: Genre) -> [String] { store[key(genre)]?["artists"] ?? [] }
+
+  /// Alben des Genres vom Server holen. Gibt true zurück, wenn sich die Zugehörigkeit geändert hat.
+  @MainActor
+  public static func refresh(genre: Genre, accountInfo: AccountInfo) async -> Bool {
+    let api = AmperKit.shared.getMeta(accountInfo).backendApi
+    var albums = [String]()
+    var artists = [String]()
+    var offset = 0
+    let pageSize = 500
+    for _ in 0 ..< 10 {
+      let query = [
+        URLQueryItem(name: "type", value: "byGenre"), URLQueryItem(name: "genre", value: genre.name),
+        URLQueryItem(name: "size", value: "\(pageSize)"), URLQueryItem(name: "offset", value: "\(offset)"),
+        URLQueryItem(name: "f", value: "json"),
+      ]
+      guard let url = try? await api.generateUrl(forAction: "getAlbumList2", query: query) else { return false }
+      var request = URLRequest(url: url, timeoutInterval: 20)
+      for (k, v) in api.httpHeaders { request.setValue(v, forHTTPHeaderField: k) }
+      guard let data = try? await URLSession.shared.data(for: request).0,
+            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let resp = json["subsonic-response"] as? [String: Any]
+      else { return false }
+      let page = (resp["albumList2"] as? [String: Any])?["album"] as? [[String: Any]] ?? []
+      for a in page {
+        if let id = a["id"].map({ "\($0)" }) { albums.append(id) }
+        if let id = a["artistId"].map({ "\($0)" }) { artists.append(id) }
+      }
+      if page.count < pageSize { break }
+      offset += pageSize
+    }
+    let entry = ["albums": albums, "artists": Array(Set(artists))]
+    let k = key(genre)
+    let old = store[k]
+    if old?["albums"] == entry["albums"], Set(old?["artists"] ?? []) == Set(artists) { return false }
+    var s = store
+    s[k] = entry
+    store = s
+    return true
   }
 }

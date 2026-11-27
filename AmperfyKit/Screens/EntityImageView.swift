@@ -181,11 +181,14 @@ open class EntityImageView: UIView {
         self.showCoverOverlay(generated)
         return
       }
-      guard let id = await GenreCoverResolver.shared.coverArtId(genre: name, accountInfo: accountInfo),
-            let image = await PlaylistCoverLoader.shared.image(coverArtId: id, accountInfo: accountInfo)
-      else { return }
+      var image: UIImage?
+      if let id = await GenreCoverResolver.shared.coverArtId(genre: name, accountInfo: accountInfo) {
+        image = await PlaylistCoverLoader.shared.image(coverArtId: id, accountInfo: accountInfo)
+      }
+      // Duffel Bag: nie ein leeres Genre-Cover – sonst eine gezeichnete Kachel mit dem Genre-Namen
+      let final = image ?? GenreCoverResolver.shared.placeholder(genre: name)
       guard let self, self.coverRequestKey == key else { return }
-      self.showCoverOverlay(image)
+      self.showCoverOverlay(final)
     }
   }
 
@@ -336,6 +339,41 @@ public final class GenreCoverResolver {
   }
 
   public func cachedCoverArtId(genre: String) -> String? { ids[genre] }
+
+  private let placeholders = NSCache<NSString, UIImage>()
+
+  /// gezeichnete Genre-Kachel (Farbverlauf je Genre + Name) als letzter Ausweg
+  public func placeholder(genre: String) -> UIImage {
+    if let cached = placeholders.object(forKey: genre as NSString) { return cached }
+    var hash: UInt64 = 5381
+    for b in genre.lowercased().utf8 { hash = (hash &* 33) &+ UInt64(b) }
+    let hue = CGFloat(hash % 360) / 360
+    let c1 = UIColor(hue: hue, saturation: 0.62, brightness: 0.78, alpha: 1)
+    let c2 = UIColor(hue: (hue + 0.09).truncatingRemainder(dividingBy: 1), saturation: 0.75, brightness: 0.38, alpha: 1)
+    let size = CGSize(width: 600, height: 600)
+    let image = UIGraphicsImageRenderer(size: size).image { ctx in
+      let cg = ctx.cgContext
+      let colors = [c1.cgColor, c2.cgColor] as CFArray
+      if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 1]) {
+        cg.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: size.width, y: size.height), options: [])
+      }
+      let style = NSMutableParagraphStyle()
+      style.alignment = .left
+      style.lineBreakMode = .byWordWrapping
+      let attrs: [NSAttributedString.Key: Any] = [
+        .font: UIFont.systemFont(ofSize: 76, weight: .heavy),
+        .foregroundColor: UIColor.white,
+        .paragraphStyle: style,
+      ]
+      let rect = CGRect(x: 44, y: 44, width: size.width - 88, height: size.height - 88)
+      let text = NSAttributedString(string: genre, attributes: attrs)
+      let bounds = text.boundingRect(with: rect.size, options: [.usesLineFragmentOrigin], context: nil)
+      text.draw(with: CGRect(x: rect.minX, y: rect.maxY - min(bounds.height, rect.height), width: rect.width, height: rect.height),
+                options: [.usesLineFragmentOrigin], context: nil)
+    }
+    placeholders.setObject(image, forKey: genre as NSString)
+    return image
+  }
 
   // MARK: erzeugte Genre-Cover (Blackbox Request, /api/genre-cover)
 

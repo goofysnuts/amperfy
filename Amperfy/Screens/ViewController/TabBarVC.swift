@@ -1580,9 +1580,11 @@ final class BlackboxPlayerVC: UIViewController, MusicPlayable, RatingViewDelegat
     buildUI()
     player.addNotifier(notifier: self)
     NotificationCenter.default.addObserver(self, selector: #selector(remoteChanged), name: RemoteSession.changedNotification, object: nil)
-    let swipe = UISwipeGestureRecognizer(target: self, action: #selector(close))
-    swipe.direction = .down
-    view.addGestureRecognizer(swipe)
+    // Nach unten ziehen: der Player folgt dem Finger und schließt erst ab genug Weg/Tempo
+    // (funktioniert auch, wenn der Inhalt scrollt – z. B. mit Lautstärkeregler bei FireTV/Echo Show)
+    dismissPan.addTarget(self, action: #selector(handleDismissPan(_:)))
+    dismissPan.delegate = self
+    view.addGestureRecognizer(dismissPan)
     // Titel antippen -> Album, Interpret antippen -> Interpreten-Seite
     titleLabel.isUserInteractionEnabled = true
     titleLabel.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(openAlbum)))
@@ -1940,6 +1942,66 @@ final class BlackboxPlayerVC: UIViewController, MusicPlayable, RatingViewDelegat
   @objc
   private func close() { dismiss(animated: true) }
 
+  private let dismissPan = UIPanGestureRecognizer()
+  private var dismissTracking = false
+
+  private var scrollIsAtTop: Bool {
+    scroll.contentOffset.y <= -scroll.adjustedContentInset.top + 1
+  }
+
+  @objc
+  private func handleDismissPan(_ g: UIPanGestureRecognizer) {
+    let ty = g.translation(in: view).y
+    let height = max(1, view.bounds.height)
+    switch g.state {
+    case .began:
+      dismissTracking = scrollIsAtTop
+    case .changed:
+      if !dismissTracking {
+        // Inhalt wurde nach oben gescrollt -> erst übernehmen, wenn er wieder oben ist und nach unten gezogen wird
+        guard scrollIsAtTop, g.velocity(in: view).y > 0 else { return }
+        dismissTracking = true
+        g.setTranslation(.zero, in: view)
+        return
+      }
+      let offset = max(0, ty)
+      // Inhalt nicht gleichzeitig scrollen lassen
+      scroll.contentOffset.y = -scroll.adjustedContentInset.top
+      view.transform = CGAffineTransform(translationX: 0, y: offset)
+      view.layer.cornerRadius = min(32, offset / 4)
+      view.layer.masksToBounds = offset > 0
+    case .ended, .cancelled, .failed:
+      guard dismissTracking else { return }
+      dismissTracking = false
+      let velocity = g.velocity(in: view).y
+      let offset = max(0, ty)
+      let shouldClose = g.state == .ended && (offset > height * 0.3 || (velocity > 1200 && offset > 40))
+      if shouldClose {
+        let remaining = max(0, height - offset)
+        let duration = min(0.32, max(0.16, Double(remaining / max(velocity, 900))))
+        UIView.animate(withDuration: duration, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
+          self.view.transform = CGAffineTransform(translationX: 0, y: height)
+        } completion: { _ in
+          self.dismiss(animated: false) {
+            self.view.transform = .identity
+          }
+        }
+      } else {
+        UIView.animate(
+          withDuration: 0.42, delay: 0, usingSpringWithDamping: 0.82, initialSpringVelocity: 0,
+          options: [.allowUserInteraction, .beginFromCurrentState]
+        ) {
+          self.view.transform = .identity
+          self.view.layer.cornerRadius = 0
+        } completion: { _ in
+          self.view.layer.masksToBounds = false
+        }
+      }
+    default:
+      break
+    }
+  }
+
   @objc private func scrubStart() { isScrubbing = true }
 
   @objc private func scrubChanged() {
@@ -2256,6 +2318,8 @@ final class PlayQueueSync: MusicPlayable {
   private var lastSave = Date.distantPast
   private var lastSeenChanged: String?
   private var suppressUntil = Date.distantPast
+  /// nach einer stillen Übernahme (play: false) darf das Laden des Titels die Wiedergabe nicht starten
+  private var holdPausedUntil = Date.distantPast
   private var queueChangedAt = Date.distantPast
   private var busy = false
   private var saveToken = 0
@@ -2462,11 +2526,15 @@ final class PlayQueueSync: MusicPlayable {
     guard !list.isEmpty else { return }
     let index = list.firstIndex { $0.id == r.current } ?? 0
     suppressUntil = Date().addingTimeInterval(4)
+    // play(context:) lädt den Titel asynchron und startet ihn, sobald er bereit ist –
+    // bei einer stillen Übernahme wird jeder Start in den nächsten Sekunden sofort wieder pausiert
+    if !play { holdPausedUntil = Date().addingTimeInterval(5) }
     player.play(context: PlayContext(name: "Duffel Bag", index: index, playables: list))
     if !play { player.pause() }
     if r.position > 1 {
       try? await Task.sleep(nanoseconds: 700_000_000)
       player.seek(toSecond: r.position)
+      if !play, player.isPlaying { player.pause() }
     }
     suppressUntil = Date().addingTimeInterval(3)
   }
@@ -2488,6 +2556,12 @@ final class PlayQueueSync: MusicPlayable {
   /// Wiedergabe auf dem iPhone gestartet: neue Warteschlange -> speichern (übernehmen);
   /// Fortsetzen -> erst den neuesten Stand eines anderen Geräts holen
   func didStartPlaying() {
+    if Date() < holdPausedUntil {
+      // still übernommene Warteschlange: nicht von selbst losspielen (einmalig – Play danach wirkt normal)
+      holdPausedUntil = .distantPast
+      player.pause()
+      return
+    }
     guard active, !suppressed else { return }
     if Date().timeIntervalSince(queueChangedAt) < 4 {
       Task { @MainActor in await self.save(check: false, force: true) }
@@ -2861,5 +2935,34 @@ extension UIView {
   dynamic func bb_viewAwakeFromNib() {
     bb_viewAwakeFromNib()
     BBNibTranslator.translate(self)
+  }
+}
+
+
+// MARK: - BlackboxPlayerVC: Ziehen zum Schließen mit dem scrollenden Inhalt koordinieren
+
+extension BlackboxPlayerVC: UIGestureRecognizerDelegate {
+  func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+    // Regler (Zeitleiste, Lautstärke) behalten ihre eigene Geste
+    var v: UIView? = touch.view
+    while let cur = v {
+      if cur is UISlider { return false }
+      v = cur.superview
+    }
+    return true
+  }
+
+  func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+    guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return true }
+    let v = pan.velocity(in: view)
+    // nur überwiegend vertikale Bewegungen nach unten (Wischen links/rechts bleibt frei)
+    return v.y > 0 && abs(v.y) > abs(v.x)
+  }
+
+  func gestureRecognizer(
+    _ gestureRecognizer: UIGestureRecognizer,
+    shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+  ) -> Bool {
+    other is UIPanGestureRecognizer && other.view is UIScrollView
   }
 }

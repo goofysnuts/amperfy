@@ -50,24 +50,7 @@ class GenreDetailVC: MultiSourceTableViewController {
 
     optionsButton = UIBarButtonItem.createOptionsBarButton()
 
-    artistsFetchedResultsController = GenreArtistsFetchedResultsController(
-      for: genre,
-      coreDataCompanion: appDelegate.storage.main,
-      isGroupedInAlphabeticSections: false
-    )
-    artistsFetchedResultsController.delegate = self
-    albumsFetchedResultsController = GenreAlbumsFetchedResultsController(
-      for: genre,
-      coreDataCompanion: appDelegate.storage.main,
-      isGroupedInAlphabeticSections: false
-    )
-    albumsFetchedResultsController.delegate = self
-    songsFetchedResultsController = GenreSongsFetchedResultsController(
-      for: genre,
-      coreDataCompanion: appDelegate.storage.main,
-      isGroupedInAlphabeticSections: false
-    )
-    songsFetchedResultsController.delegate = self
+    createFetchedResultsControllers()
     tableView.register(nibName: GenericTableCell.typeName)
     tableView.register(nibName: GenericTableCell.typeName)
     tableView.register(nibName: PlayableTableCell.typeName)
@@ -229,6 +212,48 @@ class GenreDetailVC: MultiSourceTableViewController {
         self.appDelegate.eventLogger.report(topic: "Genre Sync", error: error)
       }
       self.detailOperationsView?.refresh()
+      await self.loadServerGenreMembers()
+    }
+  }
+
+  private func createFetchedResultsControllers() {
+    artistsFetchedResultsController = GenreArtistsFetchedResultsController(
+      for: genre,
+      coreDataCompanion: appDelegate.storage.main,
+      isGroupedInAlphabeticSections: false
+    )
+    artistsFetchedResultsController.delegate = self
+    albumsFetchedResultsController = GenreAlbumsFetchedResultsController(
+      for: genre,
+      coreDataCompanion: appDelegate.storage.main,
+      isGroupedInAlphabeticSections: false
+    )
+    albumsFetchedResultsController.delegate = self
+    songsFetchedResultsController = GenreSongsFetchedResultsController(
+      for: genre,
+      coreDataCompanion: appDelegate.storage.main,
+      isGroupedInAlphabeticSections: false
+    )
+    songsFetchedResultsController.delegate = self
+  }
+
+  /// Duffel Bag: Alben, die der Server zusätzlich unter diesem Genre führt (Mehrfach-Genres), mit anzeigen
+  /// und deren Titel nachladen – sonst bleibt ein Genre mit Cover beim Öffnen leer.
+  private func loadServerGenreMembers() async {
+    let info = account.info
+    let changed = await BlackboxGenreMembers.refresh(genre: genre, accountInfo: info)
+    if changed {
+      createFetchedResultsControllers()
+      tableView.reloadData()
+      detailOperationsView?.refresh()
+    }
+    let library = appDelegate.storage.main.library
+    let syncer = appDelegate.getMeta(info).librarySyncer
+    let withoutSongs = BlackboxGenreMembers.albumIds(genre: genre).compactMap {
+      library.getAlbum(for: account, id: $0, isDetailFaultResolution: true)
+    }.filter { $0.songs.isEmpty }
+    for album in withoutSongs.prefix(25) {
+      try? await syncer.sync(album: album)
     }
   }
 

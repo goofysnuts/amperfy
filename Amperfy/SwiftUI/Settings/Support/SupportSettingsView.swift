@@ -59,7 +59,7 @@ struct SupportSettingsView: View {
               appDelegate.eventLogger.info(
                 topic: "Email Info",
                 statusCode: .emailError,
-                message: T("Email is not configured in settings app or Amperfy is not able to send an email."),
+                message: T("Email is not configured in settings app or Duffel Bag is not able to send an email."),
                 displayPopup: true
               )
             }
@@ -81,7 +81,7 @@ struct SupportSettingsView: View {
       .sheet(isPresented: $isShowingMailView) {
         MailView(
           result: $result,
-          subject: "Amperfy support",
+          subject: "Duffel Bag support",
           messageBody: """
           \nPlease describe your issue.
           \nFeedback is always welcome too.

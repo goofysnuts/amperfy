@@ -165,6 +165,7 @@ class TabBarVC: UITabBarController {
     blackboxMini.traitChangeCB = { [weak self] in self?.configureTraitChangesForMiniPlayer() }
     configureTraitChangesForMiniPlayer()
     if PlayQueueSync.isEnabled { PlayQueueSync.shared.start() }
+    RemoteAutoConnect.shared.start()
 
     registerForTraitChanges(
       [UITraitUserInterfaceStyle.self, UITraitHorizontalSizeClass.self],
@@ -2166,6 +2167,7 @@ final class DevicePickerVC: UITableViewController {
     tableView.deselectRow(at: indexPath, animated: true)
     switch indexPath.section {
     case 0:
+      RemoteAutoConnect.shared.userDisconnected(from: RemoteSession.shared.client?.baseURL)
       RemoteSession.shared.disconnect()
       tableView.reloadData()
     case 1:
@@ -2217,6 +2219,7 @@ struct BlackboxQuickSettingsView: View {
   @State private var replayGain: Bool
   @State private var autoplay: Bool
   @State private var syncQueue: Bool
+  @State private var autoRemote = RemoteAutoConnect.isEnabled
   @State private var wifi: StreamingMaxBitratePreference
   @State private var cellular: StreamingMaxBitratePreference
   @State private var resumeMessage: String?
@@ -2271,6 +2274,15 @@ struct BlackboxQuickSettingsView: View {
         if let resumeMessage { Text(resumeMessage).font(.footnote).foregroundStyle(.secondary) }
       } footer: {
         Text(T("iPhone, FireTV und Echo Show teilen sich Warteschlange und Position (über Navidrome). Startest du auf einem anderen Gerät, pausiert das bisherige und übernimmt dort, wo du warst."))
+      }
+      Section {
+        Toggle(T("Automatisch mit spielendem Gerät verbinden"), isOn: $autoRemote)
+          .onChange(of: autoRemote) { _, v in
+            RemoteAutoConnect.isEnabled = v
+            if v { RemoteAutoConnect.shared.check() }
+          }
+      } footer: {
+        Text(T("Läuft auf dem Echo Show oder FireTV bereits Musik, wird das iPhone beim Öffnen zur Fernbedienung, statt selbst abzuspielen."))
       }
       Section("Transcoding") {
         Picker(T("WLAN"), selection: $wifi) {
@@ -2964,5 +2976,120 @@ extension BlackboxPlayerVC: UIGestureRecognizerDelegate {
     shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
   ) -> Bool {
     other is UIPanGestureRecognizer && other.view is UIScrollView
+  }
+}
+
+
+// MARK: - RemoteAutoConnect (Duffel Bag)
+
+/// Läuft auf einem Echo Show / FireTV im Netz bereits Musik, verbindet sich das iPhone beim Öffnen
+/// (und solange die App offen ist) automatisch als Fernbedienung, statt selbst einen Player zu starten.
+@MainActor
+final class RemoteAutoConnect {
+  static let shared = RemoteAutoConnect()
+  private static let key = "duffelbag.autoConnectRemote"
+
+  /// Standard: an
+  static var isEnabled: Bool {
+    get { UserDefaults.standard.object(forKey: key) as? Bool ?? true }
+    set { UserDefaults.standard.set(newValue, forKey: key) }
+  }
+
+  private var started = false
+  private var timer: Timer?
+  private var checking = false
+  private let browser = FireTVBrowser()
+  private var devices: [FireTVBrowser.Device] = []
+  /// vom Nutzer getrenntes Gerät: erst wieder automatisch verbinden, wenn es zwischendurch nicht gespielt hat
+  private var suppressedHost: String?
+  private var appDelegateRef: AppDelegate { UIApplication.shared.delegate as! AppDelegate }
+
+  func start() {
+    guard !started else { return }
+    started = true
+    browser.onChange = { [weak self] found in self?.devices = found }
+    browser.start()
+    NotificationCenter.default.addObserver(
+      forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+    ) { _ in
+      Task { @MainActor in
+        RemoteAutoConnect.shared.browser.stop()
+        RemoteAutoConnect.shared.browser.start()
+        RemoteAutoConnect.shared.check()
+        RemoteAutoConnect.shared.scheduleTimer()
+      }
+    }
+    NotificationCenter.default.addObserver(
+      forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+    ) { _ in
+      Task { @MainActor in
+        RemoteAutoConnect.shared.timer?.invalidate()
+        RemoteAutoConnect.shared.browser.stop()
+      }
+    }
+    // gleich beim Start: gespeichertes Gerät sofort, gefundene Geräte nach kurzer Suche
+    check()
+    Task { @MainActor in
+      try? await Task.sleep(nanoseconds: 2_500_000_000)
+      self.check()
+    }
+    scheduleTimer()
+  }
+
+  private func scheduleTimer() {
+    timer?.invalidate()
+    timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { _ in
+      Task { @MainActor in RemoteAutoConnect.shared.check() }
+    }
+  }
+
+  func userDisconnected(from url: URL?) {
+    guard let url, let host = url.host else { return }
+    suppressedHost = host + ":" + String(url.port ?? FireTVClient.defaultPort)
+  }
+
+  private static func normalized(_ host: String) -> String {
+    var h = host
+    for prefix in ["http://", "https://"] where h.hasPrefix(prefix) { h.removeFirst(prefix.count) }
+    if !h.contains(":") { h += ":\(FireTVClient.defaultPort)" }
+    return h
+  }
+
+  /// nur prüfen, wenn das iPhone weder fernsteuert noch selbst spielt und die App sichtbar ist
+  private var shouldCheck: Bool {
+    Self.isEnabled && !RemoteSession.shared.isRemoteActive && !appDelegateRef.player.isPlaying
+      && UIApplication.shared.applicationState == .active
+  }
+
+  func check() {
+    guard shouldCheck, !checking else { return }
+    checking = true
+    Task { @MainActor in
+      defer { self.checking = false }
+      var candidates = [(host: String, name: String?)]()
+      if let saved = FireTVClient.savedHost { candidates.append((Self.normalized(saved), nil)) }
+      for device in devices {
+        if let host = await FireTVBrowser.resolve(device.endpoint) {
+          let h = Self.normalized(host)
+          if !candidates.contains(where: { $0.host == h }) { candidates.append((h, device.name)) }
+          else if let i = candidates.firstIndex(where: { $0.host == h }) { candidates[i].name = device.name }
+        }
+      }
+      for candidate in candidates {
+        guard self.shouldCheck else { return }
+        guard let client = FireTVClient(host: candidate.host),
+              let status = try? await client.status()
+        else { continue }
+        if candidate.host == self.suppressedHost {
+          // nach manueller Trennung erst wieder, wenn dort zwischendurch nichts lief
+          if !status.playing { self.suppressedHost = nil }
+          continue
+        }
+        if status.playing, status.title?.isEmpty == false {
+          RemoteSession.shared.connect(host: candidate.host, name: candidate.name ?? status.name)
+          return
+        }
+      }
+    }
   }
 }

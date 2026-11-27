@@ -3242,4 +3242,35 @@ public enum BlackboxGenreMembers {
     store = s
     return true
   }
+
+  /// Alben des Genres lokal anlegen, falls die Mediathek sie noch nicht kennt, und Titel ohne Songs nachladen.
+  /// Gibt true zurück, wenn etwas nachgeladen wurde.
+  @MainActor
+  public static func ensureLocalAlbums(genre: Genre, accountInfo: AccountInfo, limit: Int = 40) async -> Bool {
+    let ids = albumIds(genre: genre)
+    guard !ids.isEmpty else { return false }
+    let library = AmperKit.shared.storage.main.library
+    let account = library.getAccount(info: accountInfo)
+    let syncer = AmperKit.shared.getMeta(accountInfo).librarySyncer
+    var toSync = [Album]()
+    var created = false
+    for id in ids {
+      if let album = library.getAlbum(for: account, id: id, isDetailFaultResolution: false) {
+        if album.songs.isEmpty { toSync.append(album) }
+      } else if toSync.count < limit {
+        let album = library.createAlbum(account: account)
+        album.id = id
+        created = true
+        toSync.append(album)
+      }
+      if toSync.count >= limit { break }
+    }
+    if created { library.saveContext() }
+    guard !toSync.isEmpty else { return false }
+    for album in toSync {
+      try? await syncer.sync(album: album)
+    }
+    library.saveContext()
+    return true
+  }
 }

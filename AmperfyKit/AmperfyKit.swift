@@ -446,6 +446,8 @@ enum BBTranslationTable {
     ("Problem oder Feedback an den Entwickler senden", "Send issue or feedback to developer"),
     ("E-Mail ist nicht eingerichtet oder kann nicht gesendet werden.", "Email is not configured in settings app or Duffel Bag is not able to send an email."),
     ("Tippe, um Duffel Bag wieder zu öffnen", "Tap to reopen Duffel Bag"),
+    ("Automatisch mit spielendem Gerät verbinden", "Connect to playing device automatically"),
+    ("Läuft auf dem Echo Show oder FireTV bereits Musik, wird das iPhone beim Öffnen zur Fernbedienung, statt selbst abzuspielen.", "If music is already playing on the Echo Show or FireTV, the iPhone becomes a remote when opened instead of playing itself."),
     ("Protokoll exportieren", "Export log"),
     ("Support", "Support"),
     ("In die Zwischenablage kopieren", "Copy to Clipboard"),

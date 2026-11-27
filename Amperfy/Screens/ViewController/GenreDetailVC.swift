@@ -247,13 +247,11 @@ class GenreDetailVC: MultiSourceTableViewController {
       tableView.reloadData()
       detailOperationsView?.refresh()
     }
-    let library = appDelegate.storage.main.library
-    let syncer = appDelegate.getMeta(info).librarySyncer
-    let withoutSongs = BlackboxGenreMembers.albumIds(genre: genre).compactMap {
-      library.getAlbum(for: account, id: $0, isDetailFaultResolution: true)
-    }.filter { $0.songs.isEmpty }
-    for album in withoutSongs.prefix(25) {
-      try? await syncer.sync(album: album)
+    // Alben, die die lokale Mediathek noch nicht kennt, anlegen und deren Titel laden
+    if await BlackboxGenreMembers.ensureLocalAlbums(genre: genre, accountInfo: info) {
+      createFetchedResultsControllers()
+      tableView.reloadData()
+      detailOperationsView?.refresh()
     }
   }
 

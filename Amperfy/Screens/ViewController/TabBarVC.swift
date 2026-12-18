@@ -166,6 +166,7 @@ class TabBarVC: UITabBarController {
     configureTraitChangesForMiniPlayer()
     if PlayQueueSync.isEnabled { PlayQueueSync.shared.start() }
     RemoteAutoConnect.shared.start()
+    DownloadProgressMonitor.shared.start()
 
     registerForTraitChanges(
       [UITraitUserInterfaceStyle.self, UITraitHorizontalSizeClass.self],

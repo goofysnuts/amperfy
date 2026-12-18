@@ -225,12 +225,19 @@ actor DownloadManager: NSObject, DownloadManageable {
   func download(objects: [Downloadable]) {
     let downloadObjects = objects.filter { !isCheckForCachedNeeded || !$0.isCached }
       .compactMap { $0.threadSafeInfo }
+    let isPlayables = objects.contains { $0 is AbstractPlayable }
+    if isPlayables, downloadObjects.isEmpty {
+      DuffelDownloadFeedback.post(.alreadyCached(count: objects.count))
+    }
     guard !downloadObjects.isEmpty else { return }
 
     Task.detached {
       let isStorageExceeded = await self.storageExceedsCacheLimit()
       guard await !self.isCacheSizeLimited || !isStorageExceeded
-      else { return }
+      else {
+        if isPlayables { await DuffelDownloadFeedback.post(.storageLimit) }
+        return
+      }
 
       var validDls = downloadObjects
       if let isValidCheck = await self.preDownloadIsValidCheck {
@@ -598,5 +605,20 @@ actor DownloadManager: NSObject, DownloadManageable {
         suspendDownloads()
       }
     }
+  }
+}
+
+
+// MARK: - Duffel Bag: Rückmeldung, wenn ein Download gar nicht erst startet
+
+public enum DuffelDownloadFeedback: Sendable {
+  case alreadyCached(count: Int)
+  case storageLimit
+
+  public static let notification = Notification.Name("DuffelDownloadFeedback")
+
+  @MainActor
+  public static func post(_ feedback: DuffelDownloadFeedback) {
+    NotificationCenter.default.post(name: notification, object: nil, userInfo: ["feedback": feedback])
   }
 }

@@ -502,14 +502,6 @@ class EntityPreviewActionBuilder {
         guard !self.entityPlayables.isEmpty else { return }
         self.appDelegate.player.appendContextQueue(playables: self.entityPlayables)
       },
-      UIAction(title: T("Insert User Queue"), image: .userQueueInsert) { action in
-        guard !self.entityPlayables.isEmpty else { return }
-        self.appDelegate.player.insertUserQueue(playables: self.entityPlayables)
-      },
-      UIAction(title: T("Append User Queue"), image: .userQueueAppend) { action in
-        guard !self.entityPlayables.isEmpty else { return }
-        self.appDelegate.player.appendUserQueue(playables: self.entityPlayables)
-      },
     ])
   }
 

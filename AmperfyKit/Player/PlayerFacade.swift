@@ -576,16 +576,14 @@ class PlayerFacadeImpl: PlayerFacade {
     }
   }
 
+  // Duffel Bag: „Als Nächstes“/„Warteschlange“ landen in der eigenen Liste vor dem restlichen Album/der Playlist
+  // („Als Nächstes“ ganz oben, „Warteschlange“ ans Ende dieser Liste). Autoplay/Radio nutzen weiter queueHandler direkt.
   func insertContextQueue(playables: [AbstractPlayable]) {
-    if let remote = PlayerRemote.active { remote.remoteEnqueue(playables: playables, next: true); return }
-    queueHandler.insertContextQueue(playables: playables)
-    musicPlayer.notifyPlaylistUpdated()
+    insertUserQueue(playables: playables)
   }
 
   func appendContextQueue(playables: [AbstractPlayable]) {
-    if let remote = PlayerRemote.active { remote.remoteEnqueue(playables: playables, next: false); return }
-    queueHandler.appendContextQueue(playables: playables)
-    musicPlayer.notifyPlaylistUpdated()
+    appendUserQueue(playables: playables)
   }
 
   func insertUserQueue(playables: [AbstractPlayable]) {

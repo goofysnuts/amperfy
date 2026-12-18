@@ -173,7 +173,8 @@ open class EntityImageView: UIView {
        let cached = PlaylistCoverLoader.shared.cachedImage(coverArtId: id) {
       showCoverOverlay(cached)
     } else {
-      hideCoverOverlay()
+      // nicht hideCoverOverlay(): das setzt coverRequestKey zurück und das nachgeladene Cover würde verworfen
+      showCoverOverlay(GenreCoverResolver.shared.placeholder(genre: name))
     }
     Task { @MainActor [weak self] in
       if let generated = await GenreCoverResolver.shared.generatedCover(genre: name) {

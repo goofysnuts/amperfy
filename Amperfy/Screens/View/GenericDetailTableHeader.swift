@@ -140,7 +140,7 @@ class GenericDetailTableHeader: UIView {
         .themePreference,
       container: entityContainer
     )
-    titleLabel.text = entityContainer.name
+    titleLabel.setContainerName(entityContainer)
     subtitleView.isHidden = entityContainer.subtitle == nil
     subtitleLabel.text = entityContainer.subtitle
 

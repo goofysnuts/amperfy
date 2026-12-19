@@ -253,7 +253,7 @@ struct LibrarySettingsView: View {
               Alert(
                 title: Text(T("Delete Cache")),
                 message: Text(
-                  "Are you sure you want to delete this account’s downloaded songs and podcast episodes?"
+                  T("Are you sure you want to delete this account’s downloaded songs and podcast episodes?")
                 ),
                 primaryButton: .destructive(Text(T("Delete"))) {
                   appDelegate.player.stop()

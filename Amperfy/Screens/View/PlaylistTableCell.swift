@@ -38,7 +38,7 @@ class PlaylistTableCell: BasicTableCell {
   func display(playlist: Playlist, rootView: UITableViewController?) {
     self.playlist = playlist
     self.rootView = rootView
-    nameLabel.text = playlist.name
+    nameLabel.setContainerName(playlist)
     entityImage.display(
       theme: appDelegate.storage.settings.accounts.getSetting(playlist.account?.info).read
         .themePreference,

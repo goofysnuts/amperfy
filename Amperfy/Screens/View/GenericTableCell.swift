@@ -47,7 +47,7 @@ class GenericTableCell: BasicTableCell {
     self.container = container
     self.rootView = rootView
     selectionStyle = .none
-    titleLabel.text = container.name
+    titleLabel.setContainerName(container)
     subtitleLabel.isHidden = container.subtitle == nil
     subtitleLabel.text = container.subtitle
     entityImage.display(

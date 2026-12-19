@@ -2239,6 +2239,7 @@ struct BlackboxQuickSettingsView: View {
   @State private var wifi: StreamingMaxBitratePreference
   @State private var cellular: StreamingMaxBitratePreference
   @State private var resumeMessage: String?
+  @State private var autoplayMode = AutoplayMode.current
 
   @MainActor
   init() {
@@ -2278,8 +2279,12 @@ struct BlackboxQuickSettingsView: View {
       Section {
         Toggle(T("Fortlaufende Wiedergabe"), isOn: $autoplay)
           .onChange(of: autoplay) { _, v in delegate.storage.settings.user.isAutoplayEnabled = v }
-      } footer: {
-        Text(T("Wenn die Warteschlange endet, laufen ähnliche Titel weiter (Radio)."))
+        if autoplay {
+          Picker(T("Weiter mit"), selection: $autoplayMode) {
+            ForEach(AutoplayMode.allCases, id: \.self) { Text($0.title).tag($0) }
+          }
+          .onChange(of: autoplayMode) { _, v in AutoplayMode.current = v }
+        }
       }
       Section {
         Toggle(T("Eine Warteschlange für alle Geräte"), isOn: $syncQueue)

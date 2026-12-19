@@ -581,3 +581,33 @@ extension UISearchBar {
     return appDelegate.storage.settings.user.isOfflineMode
   }
 }
+
+
+// MARK: - Duffel Bag: Download-Symbol neben dem Namen
+
+extension UILabel {
+  /// Name eines Albums/einer Playlist, bei komplett heruntergeladenen Titeln mit Download-Symbol dahinter
+  func setContainerName(_ container: PlayableContainable) {
+    let name = container.name
+    let isComplete: Bool = {
+      guard container is Album || container is Playlist else { return false }
+      let playables = container.playables
+      return !playables.isEmpty && playables.isCachedCompletely
+    }()
+    guard isComplete,
+          let symbol = UIImage(
+            systemName: "arrow.down.circle.fill",
+            withConfiguration: UIImage.SymbolConfiguration(font: font, scale: .small)
+          )?.withTintColor(.secondaryLabel, renderingMode: .alwaysOriginal)
+    else {
+      attributedText = nil
+      text = name
+      accessibilityLabel = nil
+      return
+    }
+    let result = NSMutableAttributedString(string: name + " ")
+    result.append(NSAttributedString(attachment: NSTextAttachment(image: symbol)))
+    attributedText = result
+    accessibilityLabel = name + ", " + T("Heruntergeladen")
+  }
+}

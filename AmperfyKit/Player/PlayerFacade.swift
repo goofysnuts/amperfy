@@ -161,6 +161,18 @@ public struct PlayContext {
     return playables[index]
   }
 
+  /// Duffel Bag: alle Titel gemischt, Start bei Index 0 – so landet kein Titel „vor“ dem Start und
+  /// wird nie gespielt (bei getippten Titeln bleibt dieser vorne)
+  func getFullyShuffled() -> PlayContext {
+    guard playables.count > 1 else { return self }
+    var list = playables
+    var first: AbstractPlayable?
+    if isKeepIndexDuringShuffle, index < list.count { first = list.remove(at: index) }
+    list.shuffle()
+    if let first { list.insert(first, at: 0) }
+    return PlayContext(name: name, type: type, index: 0, playables: list)
+  }
+
   public func getWithShuffledIndex() -> PlayContext {
     guard !isKeepIndexDuringShuffle else { return self }
     return PlayContext(
@@ -670,13 +682,14 @@ class PlayerFacadeImpl: PlayerFacade {
   func playShuffled(context: PlayContext) {
     if let remote = PlayerRemote.active {
       guard !context.playables.isEmpty else { return }
-      remote.remotePlay(playables: context.playables, index: Int.random(in: 0 ..< context.playables.count), shuffle: true)
+      // bereits gemischt ab Index 0 senden: Zufallsmodus des Geräts mit zufälligem Start spielt sonst nur einen Teil
+      remote.remotePlay(playables: context.getFullyShuffled().playables, index: 0, shuffle: false)
       return
     }
     setPlayerModeForContextPlay(context.type)
     guard !context.playables.isEmpty else { return }
     if playerStatus.isShuffle { playerStatus.setShuffle(false) }
-    let shuffleContext = context.getWithShuffledIndex()
+    let shuffleContext = context.getFullyShuffled()
     musicPlayer.play(context: shuffleContext)
     playerStatus.setShuffle(true)
     musicPlayer.notifyShuffleUpdated()

@@ -159,10 +159,28 @@ public class AmperKit {
     backendAudioPlayer.triggerReinsertPlayableCB = curPlayer.play
     curPlayer.autoplayCB = { [weak self] song in
       guard let self, let accountInfo = song.account?.info else { return [] }
-      return try await getMeta(accountInfo).librarySyncer.requestSimilarSongs(
-        song: song,
-        count: 99
-      )
+      let syncer = getMeta(accountInfo).librarySyncer
+      let library = storage.main.library
+      let account = library.getAccount(info: accountInfo)
+      let random = { library.getRandomSongs(for: account, count: 100, onlyCached: false).filter { $0 != song } }
+      // Duffel Bag: was nach dem Ende der Warteschlange läuft, ist einstellbar
+      switch AutoplayMode.current {
+      case .radio:
+        return try await syncer.requestSimilarSongs(song: song, count: 99)
+      case .random:
+        return random()
+      case .artist:
+        guard let artist = song.artist else { return random() }
+        try? await syncer.sync(artist: artist)
+        let songs = artist.songs.compactMap(\.asSong).filter { $0 != song }.shuffled()
+        return songs.isEmpty ? random() : Array(songs.prefix(100))
+      case .genre:
+        guard let genre = song.genre else { return random() }
+        let members = BlackboxGenreMembers.songIds(genre: genre).compactMap { library.getSong(for: account, id: $0) }
+        var seen = Set<String>()
+        let songs = (genre.songs + members).filter { $0 != song && seen.insert($0.id).inserted }.shuffled()
+        return songs.isEmpty ? random() : Array(songs.prefix(100))
+      }
     }
     backendAudioPlayer.updateEqualizerEnabled(isEnabled: storage.settings.user.isEqualizerEnabled)
     backendAudioPlayer
@@ -426,8 +444,9 @@ enum BBTranslationTable {
     ("Cache-Größenlimit", "Cache Size Limit"),
     ("Alle Songs der Mediathek laden", "Download all songs in library"),
     ("OK", "OK"),
-    ("Geladene Songs und Podcast-Folgen löschen", "Delete downloaded songs and podcast episodes"),
-    ("Cache löschen", "Delete Cache"),
+    ("Downloads löschen", "Delete downloaded songs and podcast episodes"),
+    ("Alle heruntergeladenen Songs und Podcast-Folgen dieses Kontos löschen?", "Are you sure you want to delete this account’s downloaded songs and podcast episodes?"),
+    ("Downloads löschen", "Delete Downloads"),
     ("Löschen", "Delete"),
     ("Cache", "Cache"),
     ("Cover", "Artworks"),
@@ -448,6 +467,9 @@ enum BBTranslationTable {
     ("Tippe, um Duffel Bag wieder zu öffnen", "Tap to reopen Duffel Bag"),
     ("Bereits heruntergeladen", "Already downloaded"),
     ("Heruntergeladen", "Downloaded"),
+    ("Zufall", "Random"),
+    ("Interpret", "Artist"),
+    ("Weiter mit", "Continue with"),
     ("Neue Titel automatisch laden", "Download new tracks automatically"),
     ("Der Titel ist schon offline verfügbar.", "This track is already available offline."),
     ("Alle Titel sind schon offline verfügbar.", "All tracks are already available offline."),
@@ -715,7 +737,7 @@ enum BBTranslationTable {
     ("Zufällige Interpreten", "Random Artists"),
     ("Zufällige Songs", "Random Songs"),
     ("Oft gespielte Alben", "Frequently Played Albums"),
-    ("Aus dem Speicher entfernen", "Remove from Cache"),
+    ("Downloads löschen", "Remove from Cache"),
     ("Zufällig abspielen", "Play shuffled"),
     ("In Benutzer-Warteschlange einfügen", "Insert in User Queue"),
     ("An Benutzer-Warteschlange anhängen", "Append to User Queue"),
@@ -887,4 +909,27 @@ enum BBTranslationTable {
     ("Hörbücher", "Audiobooks"),
     ("Deine Playlists", "Your Playlists"),
   ]
+}
+
+
+// MARK: - Duffel Bag: Fortlaufende Wiedergabe
+
+public enum AutoplayMode: String, CaseIterable, Sendable {
+  case radio, random, artist, genre
+
+  private static let key = "duffelbag.autoplayMode"
+
+  public static var current: AutoplayMode {
+    get { AutoplayMode(rawValue: UserDefaults.standard.string(forKey: key) ?? "") ?? .radio }
+    set { UserDefaults.standard.set(newValue.rawValue, forKey: key) }
+  }
+
+  public var title: String {
+    switch self {
+    case .radio: return T("Radio")
+    case .random: return T("Zufall")
+    case .artist: return T("Interpret")
+    case .genre: return T("Genre")
+    }
+  }
 }

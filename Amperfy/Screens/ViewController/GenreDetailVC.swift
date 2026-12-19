@@ -241,18 +241,25 @@ class GenreDetailVC: MultiSourceTableViewController {
   /// und deren Titel nachladen – sonst bleibt ein Genre mit Cover beim Öffnen leer.
   private func loadServerGenreMembers() async {
     let info = account.info
-    let changed = await BlackboxGenreMembers.refresh(genre: genre, accountInfo: info)
-    if changed {
-      createFetchedResultsControllers()
-      tableView.reloadData()
-      detailOperationsView?.refresh()
-    }
+    _ = await BlackboxGenreMembers.refresh(genre: genre, accountInfo: info)
+    reloadGenreContent()
     // Alben, die die lokale Mediathek noch nicht kennt, anlegen und deren Titel laden
-    if await BlackboxGenreMembers.ensureLocalAlbums(genre: genre, accountInfo: info) {
-      createFetchedResultsControllers()
+    _ = await BlackboxGenreMembers.ensureLocalAlbums(genre: genre, accountInfo: info)
+    reloadGenreContent()
+    // im Hintergrund gespeicherte Titel kommen etwas verzögert im Haupt-Kontext an
+    try? await Task.sleep(nanoseconds: 1_500_000_000)
+    reloadGenreContent()
+  }
+
+  /// FRCs neu aufbauen (Prädikat hängt von der Server-Zugehörigkeit ab) und Suche/Filter wieder anwenden
+  private func reloadGenreContent() {
+    createFetchedResultsControllers()
+    if let searchController = navigationItem.searchController {
+      updateSearchResults(for: searchController)
+    } else {
       tableView.reloadData()
-      detailOperationsView?.refresh()
     }
+    detailOperationsView?.refresh()
   }
 
   override func viewWillDisappear(_ animated: Bool) {

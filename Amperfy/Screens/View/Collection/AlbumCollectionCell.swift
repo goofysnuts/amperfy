@@ -113,7 +113,7 @@ class AlbumCollectionCell: BasicCollectionCell {
   ) {
     self.container = container
     self.rootView = rootView
-    titleLabel.text = container.name
+    titleLabel.setContainerName(container)
     subtitleLabel.text = container.subtitle
     entityImage.display(
       theme: appDelegate.storage.settings.accounts.getSetting(container.account?.info).read

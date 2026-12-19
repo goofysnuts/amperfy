@@ -519,6 +519,8 @@ class BackendAudioPlayer: NSObject {
     currentMetadataDuration = Double(playable.duration)
     currentPlayable = playable
     streamTimeOffset = 0.0
+    // ein noch offener Sprung gehört zum vorherigen Titel – sonst startet der (vorgeladene) nächste mittendrin
+    seekTimeWhenStarted = nil
     streamRestartRequest += 1
     shouldPlayAfterStreamRestart = nil
     if isPreviousPlaylableFinshed, let nextPreloadedPlayable = nextPreloadedPlayable,

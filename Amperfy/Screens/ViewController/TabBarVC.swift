@@ -167,6 +167,7 @@ class TabBarVC: UITabBarController {
     if PlayQueueSync.isEnabled { PlayQueueSync.shared.start() }
     RemoteAutoConnect.shared.start()
     DownloadProgressMonitor.shared.start()
+    PlaylistAutoDownload.start()
 
     registerForTraitChanges(
       [UITraitUserInterfaceStyle.self, UITraitHorizontalSizeClass.self],
@@ -463,7 +464,7 @@ final class FireTVBrowser {
     browser.browseResultsChangedHandler = { [weak self] results, _ in
       let devices = results.compactMap { result -> Device? in
         if case let .service(name, _, _, _) = result.endpoint {
-          return Device(name: name, endpoint: result.endpoint)
+          return Device(name: RemoteSession.displayName(name), endpoint: result.endpoint)
         }
         return nil
       }
@@ -868,7 +869,7 @@ final class RemoteSession: PlayerRemoteRedirect {
   func connect(host: String, name: String?) {
     guard let c = FireTVClient(host: host) else { return }
     client = c
-    deviceName = name ?? host
+    deviceName = name.map(Self.displayName) ?? host
     FireTVClient.savedHost = host
     PlayerRemote.redirect = self
     RemoteVolumeButtons.shared.start()
@@ -880,6 +881,14 @@ final class RemoteSession: PlayerRemoteRedirect {
     }
     startPolling()
     post()
+  }
+
+  /// „Duffel Bag Echo Show“ / „Blackbox Echo Show“ -> „Echo Show“ (App-Name steckt im Bonjour-Dienstnamen)
+  nonisolated static func displayName(_ name: String) -> String {
+    for prefix in ["Duffel Bag ", "Blackbox ", "FireSonic "] where name.hasPrefix(prefix) && name.count > prefix.count {
+      return String(name.dropFirst(prefix.count))
+    }
+    return name
   }
 
   func disconnect() {
@@ -1069,10 +1078,14 @@ final class RemoteVolumeButtons {
     guard isRunning, let value else { return }
     guard Date().timeIntervalSince(lastUserChange) > 2 else { return }
     let target = Float(value)
-    if !isSynced || abs(AVAudioSession.sharedInstance().outputVolume - target) > 0.04 {
+    // erst als synchron gelten, wenn das iPhone die Gerätelautstärke tatsächlich zeigt – vorher würde eine
+    // abweichende iPhone-Lautstärke (z. B. nach dem Öffnen der App) ans Gerät geschickt
+    if abs(AVAudioSession.sharedInstance().outputVolume - target) > 0.04 {
+      isSynced = false
       setSystemVolume(target)
+    } else {
+      isSynced = true
     }
-    isSynced = true
   }
 
   /// volume slider in the player was moved
@@ -1084,6 +1097,8 @@ final class RemoteVolumeButtons {
 
   private func becameActive() {
     guard isRunning else { return }
+    // iOS meldet beim Zurückkehren die iPhone-Lautstärke – nicht ans Gerät senden, erst neu angleichen
+    isSynced = false
     try? AVAudioSession.sharedInstance().setActive(true)
     installVolumeView()
   }
@@ -2356,6 +2371,7 @@ final class PlayQueueSync: MusicPlayable {
   /// nur, wenn das iPhone selbst spielt (nicht als Fernbedienung)
   private var active: Bool {
     Self.isEnabled && !RemoteSession.shared.isRemoteActive && player.playerMode == .music
+      && RemoteAutoConnect.shared.initialCheckDone
   }
 
   private var suppressed: Bool { Date() < suppressUntil }
@@ -2538,6 +2554,9 @@ final class PlayQueueSync: MusicPlayable {
     let list = await songs(for: r)
     guard !list.isEmpty else { return }
     let index = list.firstIndex { $0.id == r.current } ?? 0
+    // inzwischen mit Echo Show/FireTV verbunden? Dann nichts übernehmen – sonst ginge die Warteschlange
+    // an das Gerät und dessen Titel finge von vorne an
+    guard active else { return }
     suppressUntil = Date().addingTimeInterval(4)
     // play(context:) lädt den Titel asynchron und startet ihn, sobald er bereit ist –
     // bei einer stillen Übernahme wird jeder Start in den nächsten Sekunden sofort wieder pausiert
@@ -2997,6 +3016,8 @@ final class RemoteAutoConnect {
   }
 
   private var started = false
+  /// erst danach darf PlayQueueSync die Warteschlange angleichen (sonst spielt das iPhone kurz selbst)
+  private(set) var initialCheckDone = false
   private var timer: Timer?
   private var checking = false
   private let browser = FireTVBrowser()
@@ -3032,7 +3053,11 @@ final class RemoteAutoConnect {
     check()
     Task { @MainActor in
       try? await Task.sleep(nanoseconds: 2_500_000_000)
-      self.check()
+      // die erste Prüfung (gespeichertes Gerät) kann noch laufen
+      for _ in 0 ..< 20 where self.checking { try? await Task.sleep(nanoseconds: 250_000_000) }
+      await self.checkNow()
+      self.initialCheckDone = true
+      if !RemoteSession.shared.isRemoteActive { PlayQueueSync.shared.poll() }
     }
     scheduleTimer()
   }
@@ -3063,9 +3088,13 @@ final class RemoteAutoConnect {
   }
 
   func check() {
+    Task { @MainActor in await self.checkNow() }
+  }
+
+  private func checkNow() async {
     guard shouldCheck, !checking else { return }
     checking = true
-    Task { @MainActor in
+    do {
       defer { self.checking = false }
       var candidates = [(host: String, name: String?)]()
       if let saved = FireTVClient.savedHost { candidates.append((Self.normalized(saved), nil)) }

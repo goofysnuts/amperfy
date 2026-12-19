@@ -2577,6 +2577,70 @@ struct BBRBookDetailView: View {
 
 // MARK: - Blackbox: angepinnte Playlists (Home "Deine Playlists", eigene Reihenfolge)
 
+// MARK: - Duffel Bag: Playlists automatisch herunterladen
+
+/// Für markierte Playlists werden neue Titel automatisch geladen – lokal hinzugefügte sofort,
+/// auf dem Server hinzugefügte (z. B. Spotify-Import) beim Öffnen der App.
+@MainActor
+enum PlaylistAutoDownload {
+  private static func key(_ account: AccountInfo) -> String { "duffelbag.autoDownloadPlaylists.\(account.ident)" }
+  private static var started = false
+
+  static func isEnabled(_ id: String, account: AccountInfo) -> Bool {
+    (UserDefaults.standard.stringArray(forKey: key(account)) ?? []).contains(id)
+  }
+
+  static func toggle(_ id: String, account: AccountInfo) {
+    var list = UserDefaults.standard.stringArray(forKey: key(account)) ?? []
+    if let idx = list.firstIndex(of: id) { list.remove(at: idx) } else { list.append(id) }
+    UserDefaults.standard.set(list, forKey: key(account))
+    if list.contains(id) { download(playlistId: id, account: account, syncFirst: false) }
+  }
+
+  static func start() {
+    guard !started else { return }
+    started = true
+    NotificationCenter.default.addObserver(forName: Playlist.itemsAddedNotification, object: nil, queue: .main) { note in
+      guard let id = note.userInfo?["id"] as? String else { return }
+      Task { @MainActor in
+        guard let account = (UIApplication.shared.delegate as? AppDelegate)?.storage.settings.accounts.active,
+              isEnabled(id, account: account)
+        else { return }
+        download(playlistId: id, account: account, syncFirst: false)
+      }
+    }
+    NotificationCenter.default.addObserver(
+      forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+    ) { _ in
+      Task { @MainActor in syncAll() }
+    }
+    syncAll()
+  }
+
+  private static func syncAll() {
+    guard let delegate = UIApplication.shared.delegate as? AppDelegate,
+          delegate.storage.settings.user.isOnlineMode,
+          let account = delegate.storage.settings.accounts.active
+    else { return }
+    for id in UserDefaults.standard.stringArray(forKey: key(account)) ?? [] {
+      download(playlistId: id, account: account, syncFirst: true)
+    }
+  }
+
+  private static func download(playlistId: String, account: AccountInfo, syncFirst: Bool) {
+    guard let delegate = UIApplication.shared.delegate as? AppDelegate else { return }
+    let library = delegate.storage.main.library
+    let acc = library.getAccount(info: account)
+    guard let playlist = library.getPlaylist(for: acc, id: playlistId) else { return }
+    Task { @MainActor in
+      if syncFirst { try? await delegate.getMeta(account).librarySyncer.syncDown(playlist: playlist) }
+      let missing = playlist.playables.filter { !$0.isCached }
+      guard !missing.isEmpty else { return }
+      delegate.getMeta(account).playableDownloadManager.download(objects: missing)
+    }
+  }
+}
+
 enum BlackboxPlaylistPins {
   static let changedNotification = Notification.Name("BlackboxPlaylistPinsChanged")
 

@@ -175,6 +175,14 @@ class EntityPreviewActionBuilder {
       ) { _ in
         BlackboxPlaylistPins.toggle(playlist.id, account: account.info)
       })
+      let autoDownload = PlaylistAutoDownload.isEnabled(playlist.id, account: account.info)
+      elementHandlingActions.append(UIAction(
+        title: T("Neue Titel automatisch laden"),
+        image: UIImage(systemName: "arrow.down.circle.dotted"),
+        state: autoDownload ? .on : .off
+      ) { _ in
+        PlaylistAutoDownload.toggle(playlist.id, account: account.info)
+      })
       if PlaylistCategoryRegistry.category(ofPlaylistId: playlist.id) == nil {
         let info = account.info
         elementHandlingActions.append(UIAction(

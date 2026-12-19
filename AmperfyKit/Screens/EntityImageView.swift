@@ -95,6 +95,52 @@ open class EntityImageView: UIView {
       cornerRadius: cornerRadius
     )
     displayServerCoverIfAvailable(container: container)
+    updateDownloadBadge(container: container)
+  }
+
+  // MARK: Duffel Bag – Symbol für komplett heruntergeladene Alben/Playlists
+
+  private var downloadBadge: UIImageView?
+
+  private func updateDownloadBadge(container: PlayableContainable) {
+    // shortcut: wird beim nächsten Anzeigen der Zelle aktualisiert, nicht live während des Downloads
+    let isComplete: Bool = {
+      guard container is Album || container is Playlist else { return false }
+      let playables = container.playables
+      return !playables.isEmpty && playables.isCachedCompletely
+    }()
+    guard isComplete else {
+      downloadBadge?.isHidden = true
+      return
+    }
+    let badge = downloadBadge ?? {
+      let v = UIImageView()
+      v.translatesAutoresizingMaskIntoConstraints = false
+      v.contentMode = .scaleAspectFit
+      v.preferredSymbolConfiguration = UIImage.SymbolConfiguration(paletteColors: [.white, .systemGreen])
+      v.image = UIImage(systemName: "arrow.down.circle.fill")
+      v.layer.shadowColor = UIColor.black.cgColor
+      v.layer.shadowOpacity = 0.3
+      v.layer.shadowRadius = 2
+      v.layer.shadowOffset = CGSize(width: 0, height: 1)
+      v.isAccessibilityElement = true
+      v.accessibilityLabel = T("Heruntergeladen")
+      addSubview(v)
+      let size = v.widthAnchor.constraint(equalTo: widthAnchor, multiplier: 0.2)
+      size.priority = .defaultHigh
+      NSLayoutConstraint.activate([
+        size,
+        v.widthAnchor.constraint(lessThanOrEqualToConstant: 26),
+        v.widthAnchor.constraint(greaterThanOrEqualToConstant: 14),
+        v.heightAnchor.constraint(equalTo: v.widthAnchor),
+        v.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+        v.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
+      ])
+      downloadBadge = v
+      return v
+    }()
+    badge.isHidden = false
+    bringSubviewToFront(badge)
   }
 
   // MARK: FireSonic – playlist covers from the server (Navidrome)
@@ -122,6 +168,7 @@ open class EntityImageView: UIView {
       coverOverlay = overlay
     }
     bringSubviewToFront(overlay)
+    if let downloadBadge { bringSubviewToFront(downloadBadge) }
     overlay.image = image
     overlay.isHidden = false
   }

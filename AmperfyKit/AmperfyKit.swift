@@ -447,6 +447,8 @@ enum BBTranslationTable {
     ("E-Mail ist nicht eingerichtet oder kann nicht gesendet werden.", "Email is not configured in settings app or Duffel Bag is not able to send an email."),
     ("Tippe, um Duffel Bag wieder zu öffnen", "Tap to reopen Duffel Bag"),
     ("Bereits heruntergeladen", "Already downloaded"),
+    ("Heruntergeladen", "Downloaded"),
+    ("Neue Titel automatisch laden", "Download new tracks automatically"),
     ("Der Titel ist schon offline verfügbar.", "This track is already available offline."),
     ("Alle Titel sind schon offline verfügbar.", "All tracks are already available offline."),
     ("Download nicht möglich", "Download not possible"),

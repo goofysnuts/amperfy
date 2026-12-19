@@ -247,6 +247,14 @@ public class Playlist: Identifyable {
     updateDuration(byIncreasingDuration: playable.duration)
     updateArtworkItems()
     library.saveContext()
+    Self.postItemsAdded(self)
+  }
+
+  /// Duffel Bag: Playlists mit automatischem Download hören darauf
+  public static let itemsAddedNotification = Notification.Name("DuffelPlaylistItemsAdded")
+
+  private static func postItemsAdded(_ playlist: Playlist) {
+    NotificationCenter.default.post(name: itemsAddedNotification, object: nil, userInfo: ["id": playlist.id])
   }
 
   public func append(playables playablesToAppend: [AbstractPlayable]) {
@@ -257,6 +265,7 @@ public class Playlist: Identifyable {
     updateDuration(byIncreasingDuration: playablesToAppend.reduce(0) { $0 + $1.duration })
     updateArtworkItems()
     library.saveContext()
+    Self.postItemsAdded(self)
   }
 
   public func createAndAppendPlaylistItem(for playable: AbstractPlayable) {
@@ -401,6 +410,7 @@ public class Playlist: Identifyable {
       updateArtworkItems()
     }
     library.saveContext()
+    Self.postItemsAdded(self)
   }
 
   public func movePlaylistItem(fromIndex: Int, to: Int) {
